@@ -59,6 +59,13 @@ export async function authMiddleware(
       return;
     }
 
+    if (!user.hasPaidAccess) {
+      res.status(401).json({
+        message: 'Your access to MoneyFlow 360 has been revoked. Please contact support.',
+      });
+      return;
+    }
+
     req.user = {
       id: user._id.toString(),
       email: user.email,

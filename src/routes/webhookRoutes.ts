@@ -1,9 +1,13 @@
 import { Router } from 'express';
-import { handleStanStoreWebhook } from '../controllers/webhookController';
+import {
+  handleStanStoreRevoke,
+  handleStanStoreWebhook,
+} from '../controllers/webhookController';
 
 const router = Router();
 
-// Stan Store Webhook endpoint (triggered via Zapier upon purchase)
+// Stan Store Webhook endpoints (triggered via Zapier upon purchase or refund)
 router.post('/stan-store', handleStanStoreWebhook);
+router.post('/stan-store/revoke', handleStanStoreRevoke);
 
 export default router;

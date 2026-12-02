@@ -227,6 +227,13 @@ export async function login(
       return;
     }
 
+    if (!user.hasPaidAccess) {
+      res.status(403).json({
+        message: 'Your access to MoneyFlow 360 has been revoked. Please contact support.',
+      });
+      return;
+    }
+
     const token = signAuthToken(user);
 
     res.status(200).json({
@@ -262,7 +269,7 @@ export async function forgotPassword(
     }
 
     const user = await User.findOne({ email: normalizedEmail });
-    if (!user) {
+    if (!user || !user.hasPaidAccess) {
       res.status(200).json({
         message: 'If an account exists, a reset link has been sent to your email.',
       });

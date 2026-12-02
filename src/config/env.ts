@@ -2,12 +2,11 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-const DEFAULT_PRIMARY_FRONTEND_URL = 'https://www.leahblueliving.com';
+const DEFAULT_PRIMARY_FRONTEND_URL = 'https://leahblueliving.com';
 
 const DEFAULT_ALLOWED_ORIGINS = [
   'https://leahblueliving.com',
   'https://www.leahblueliving.com',
-  'https://leah-blue-budget.vercel.app',
   'http://localhost:3000',
   'http://localhost:5173',
   'http://127.0.0.1:5173',

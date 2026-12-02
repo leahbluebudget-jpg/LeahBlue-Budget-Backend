@@ -3,6 +3,41 @@ import { NextFunction, Request, Response } from 'express';
 import { Resend } from 'resend';
 import { getEmailFrom, getPrimaryFrontendUrl } from '../config/env';
 import { AccessKey } from '../models/AccessKey';
+import { User } from '../models/User';
+
+function verifyWebhookSecret(req: Request): boolean {
+  const expectedSecret = process.env.STAN_WEBHOOK_SECRET;
+  if (!expectedSecret) {
+    return false;
+  }
+
+  const headerSecret = req.headers['x-webhook-secret'];
+  const authHeader = req.headers.authorization;
+  const candidate =
+    typeof headerSecret === 'string' && headerSecret.trim()
+      ? headerSecret.trim()
+      : typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+
+  if (!candidate) {
+    return false;
+  }
+
+  const expectedBuf = Buffer.from(expectedSecret, 'utf8');
+  const candidateBuf = Buffer.from(candidate, 'utf8');
+  if (expectedBuf.length !== candidateBuf.length) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(expectedBuf, candidateBuf);
+}
+
+function extractCustomerEmail(body: Record<string, unknown>): string {
+  const rawEmail =
+    body.email || body.customer_email || body['Customer Email'] || body.buyer_email || '';
+  return typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
+}
 
 /**
  * Handles incoming webhooks from Stan Store (via Zapier) upon purchase.
@@ -15,30 +50,20 @@ export async function handleStanStoreWebhook(
   next: NextFunction,
 ): Promise<void> {
   try {
-    const webhookSecret =
-      (req.headers['x-webhook-secret'] as string) ||
-      (req.query.secret as string) ||
-      (typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
-        ? req.headers.authorization.slice(7)
-        : '');
-
-    const expectedSecret = process.env.STAN_WEBHOOK_SECRET;
-
-    if (!expectedSecret || webhookSecret !== expectedSecret) {
+    if (!verifyWebhookSecret(req)) {
       res.status(401).json({ message: 'Unauthorized: Invalid or missing webhook secret' });
       return;
     }
 
-    const body = req.body || {};
-    const rawEmail = body.email || body.customer_email || body['Customer Email'] || body.buyer_email || '';
+    const body = (req.body || {}) as Record<string, unknown>;
+    const email = extractCustomerEmail(body);
     const rawName = body.name || body.customer_name || body['Customer Name'] || body.first_name || '';
 
-    if (typeof rawEmail !== 'string' || !rawEmail.trim()) {
+    if (!email) {
       res.status(400).json({ message: 'Customer email is required in webhook payload' });
       return;
     }
 
-    const email = rawEmail.trim().toLowerCase();
     const customerName = typeof rawName === 'string' ? rawName.trim() : '';
 
     // Generate secure 32-byte hex activation token
@@ -105,6 +130,61 @@ export async function handleStanStoreWebhook(
       token: accessKey.token,
       email: accessKey.email,
       activationLink,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Handles refund / access revocation webhooks from Stan Store (via Zapier).
+ * Immediately revokes the user's paid access (invalidating active JWTs on the next request)
+ * and marks any unused activation tokens for that email as used.
+ */
+export async function handleStanStoreRevoke(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    if (!verifyWebhookSecret(req)) {
+      res.status(401).json({ message: 'Unauthorized: Invalid or missing webhook secret' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const email = extractCustomerEmail(body);
+
+    if (!email) {
+      res.status(400).json({ message: 'Customer email is required in webhook payload' });
+      return;
+    }
+
+    const now = new Date();
+    const [updatedUser, tokenResult] = await Promise.all([
+      User.findOneAndUpdate(
+        { email },
+        {
+          $set: {
+            hasPaidAccess: false,
+            resetPasswordToken: null,
+            resetPasswordExpires: null,
+          },
+        },
+        { new: true },
+      ),
+      AccessKey.updateMany(
+        { email, isUsed: false },
+        { $set: { isUsed: true, usedAt: now } },
+      ),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      message: 'Customer access revoked',
+      email,
+      userRevoked: Boolean(updatedUser),
+      invalidatedTokens: tokenResult.modifiedCount ?? 0,
     });
   } catch (error) {
     next(error);
