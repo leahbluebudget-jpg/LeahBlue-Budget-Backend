@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { NextFunction, Request, Response } from 'express';
 import { Resend } from 'resend';
+import { getEmailFrom, getPrimaryFrontendUrl } from '../config/env';
 import { AccessKey } from '../models/AccessKey';
 
 /**
@@ -54,14 +55,14 @@ export async function handleStanStoreWebhook(
       source: 'stan-store',
     });
 
-    const frontendUrl = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
+    const frontendUrl = getPrimaryFrontendUrl();
     const activationLink = `${frontendUrl}/register?token=${token}&email=${encodeURIComponent(email)}`;
 
     const resendApiKey = process.env.RESEND_API_KEY;
     if (resendApiKey) {
       try {
         const resend = new Resend(resendApiKey);
-        const fromEmail = process.env.RESEND_FROM_EMAIL || 'onboarding@resend.dev';
+        const fromEmail = getEmailFrom();
 
         await resend.emails.send({
           from: fromEmail,

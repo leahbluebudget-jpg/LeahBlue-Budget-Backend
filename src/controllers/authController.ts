@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import { NextFunction, Request, Response } from 'express';
 import jwt, { SignOptions } from 'jsonwebtoken';
 import { Resend } from 'resend';
-import { env } from '../config/env';
+import { env, getEmailFrom, getPrimaryFrontendUrl } from '../config/env';
 import { AccessKey } from '../models/AccessKey';
 import { IUser, User } from '../models/User';
 
@@ -284,14 +284,9 @@ export async function forgotPassword(
     }
 
     const resend = new Resend(resendApiKey);
-    const frontendBase = (
-      process.env.FRONTEND_URL ||
-      env.frontendUrl ||
-      'https://leah-blue-budget.vercel.app'
-    ).replace(/\/$/, '');
+    const frontendBase = getPrimaryFrontendUrl();
     const resetUrl = `${frontendBase}/reset-password/${token}`;
-    const fromAddress =
-      process.env.RESEND_FROM_EMAIL || env.resendFromEmail || 'onboarding@resend.dev';
+    const fromAddress = getEmailFrom();
 
     await resend.emails.send({
       from: fromAddress,
