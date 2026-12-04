@@ -38,7 +38,7 @@ function serializeUser(user: IUser) {
 }
 
 /**
- * Registers a new user after verifying the unique Stan Store activation token (or legacy static key).
+ * Registers a new user after verifying a unique, single-use Stan Store activation token.
  */
 export async function register(
   req: Request,
@@ -73,12 +73,12 @@ export async function register(
 
     if (!candidateToken) {
       res.status(403).json({
-        message: 'Activation link or access key is required to register. Access is only available with a valid Stan Store purchase.',
+        message: 'Activation link or token is required to register. Access is only available with a valid Stan Store purchase.',
       });
       return;
     }
 
-    let keyDoc = await AccessKey.findOne({ token: candidateToken, isUsed: false });
+    const keyDoc = await AccessKey.findOne({ token: candidateToken, isUsed: false });
     let isAuthorized = false;
 
     if (keyDoc) {
@@ -96,8 +96,6 @@ export async function register(
         return;
       }
 
-      isAuthorized = true;
-    } else if (process.env.STAN_STORE_ACCESS_KEY && candidateToken === process.env.STAN_STORE_ACCESS_KEY) {
       isAuthorized = true;
     }
 
@@ -153,11 +151,6 @@ export async function verifyActivationToken(
     const token = typeof rawToken === 'string' ? rawToken.trim() : '';
     if (!token) {
       res.status(400).json({ valid: false, message: 'Token is required' });
-      return;
-    }
-
-    if (process.env.STAN_STORE_ACCESS_KEY && token === process.env.STAN_STORE_ACCESS_KEY) {
-      res.status(200).json({ valid: true, email: '', isStaticKey: true });
       return;
     }
 

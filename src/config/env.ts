@@ -77,7 +77,6 @@ export const env = {
   frontendUrl: getPrimaryFrontendUrl(),
   allowedOrigins: getAllowedOrigins(),
   corsOrigin: process.env.CORS_ORIGIN || '',
-  stanStoreAccessKey: process.env.STAN_STORE_ACCESS_KEY || '',
   jwtSecret: process.env.JWT_SECRET || '',
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   resendApiKey: process.env.RESEND_API_KEY || '',
