@@ -2,11 +2,11 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-const DEFAULT_PRIMARY_FRONTEND_URL = 'https://leahblueliving.com';
+const DEFAULT_PRIMARY_FRONTEND_URL = 'https://moneyflow360.com';
 
 const DEFAULT_ALLOWED_ORIGINS = [
-  'https://leahblueliving.com',
-  'https://www.leahblueliving.com',
+  'https://moneyflow360.com',
+  'https://www.moneyflow360.com',
   'http://localhost:3000',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
@@ -67,7 +67,7 @@ export function getEmailFrom(): string {
   if (configured && configured.trim()) {
     return configured.trim();
   }
-  return 'MoneyFlow 360 <noreply@leahblueliving.com>';
+  return 'MoneyFlow 360 <noreply@moneyflow360.com>';
 }
 
 export const env = {
