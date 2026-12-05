@@ -78,52 +78,71 @@ export async function register(
       return;
     }
 
-    const keyDoc = await AccessKey.findOne({ token: candidateToken, isUsed: false });
-    let isAuthorized = false;
-
-    if (keyDoc) {
-      if (keyDoc.expiresAt && keyDoc.expiresAt.getTime() < Date.now()) {
-        res.status(403).json({
-          message: 'This activation link has expired. Please contact support.',
-        });
-        return;
-      }
-
-      if (keyDoc.email && keyDoc.email.toLowerCase() !== normalizedEmail) {
-        res.status(400).json({
-          message: `This activation link is assigned to a different email address (${keyDoc.email}). Please register using that email or contact support.`,
-        });
-        return;
-      }
-
-      isAuthorized = true;
-    }
-
-    if (!isAuthorized) {
-      res.status(403).json({
-        message: 'This activation link is invalid or has already been used. Please verify your purchase.',
-      });
-      return;
-    }
-
     const existingUser = await User.findOne({ email: normalizedEmail });
     if (existingUser) {
       res.status(409).json({ message: 'An account with this email already exists' });
       return;
     }
 
-    const hashedPassword = await bcrypt.hash(password, SALT_ROUNDS);
+    const now = new Date();
+    // Atomically claim the single-use activation token to prevent race conditions
+    const claimedKey = await AccessKey.findOneAndUpdate(
+      {
+        token: candidateToken,
+        isUsed: false,
+        $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+      },
+      { $set: { isUsed: true, usedAt: now } },
+      { new: true },
+    );
 
-    const user = await User.create({
-      email: normalizedEmail,
-      password: hashedPassword,
-      hasPaidAccess: true,
-    });
+    if (!claimedKey) {
+      const existingKey = await AccessKey.findOne({ token: candidateToken });
+      if (existingKey && !existingKey.isUsed && existingKey.expiresAt && existingKey.expiresAt.getTime() <= now.getTime()) {
+        res.status(403).json({
+          message: 'This activation link has expired. Please contact support.',
+        });
+        return;
+      }
+      res.status(403).json({
+        message: 'This activation link is invalid or has already been used. Please verify your purchase.',
+      });
+      return;
+    }
 
-    if (keyDoc) {
-      keyDoc.isUsed = true;
-      keyDoc.usedAt = new Date();
-      await keyDoc.save();
+    const rollbackToken = async () => {
+      await AccessKey.updateOne(
+        { _id: claimedKey._id },
+        { $set: { isUsed: false, usedAt: null } },
+      ).catch((rollbackErr) => {
+        console.error('Failed to rollback activation token:', rollbackErr);
+      });
+    };
+
+    if (claimedKey.email && claimedKey.email.toLowerCase() !== normalizedEmail) {
+      await rollbackToken();
+      res.status(400).json({
+        message: `This activation link is assigned to a different email address (${claimedKey.email}). Please register using that email or contact support.`,
+      });
+      return;
+    }
+
+    let user: IUser;
+    try {
+      const hashedPassword = await bcrypt.hash(password, SALT_ROUNDS);
+      user = await User.create({
+        email: normalizedEmail,
+        password: hashedPassword,
+        hasPaidAccess: true,
+      });
+    } catch (createErr) {
+      await rollbackToken();
+      const mongoCode = (createErr as { code?: number })?.code;
+      if (mongoCode === 11000) {
+        res.status(409).json({ message: 'An account with this email already exists' });
+        return;
+      }
+      throw createErr;
     }
 
     const authToken = signAuthToken(user);
@@ -288,7 +307,7 @@ export async function forgotPassword(
     const resetUrl = `${frontendBase}/reset-password/${token}`;
     const fromAddress = getEmailFrom();
 
-    await resend.emails.send({
+    const { error: resendError } = await resend.emails.send({
       from: fromAddress,
       to: user.email,
       subject: 'Reset Your MoneyFlow 360 Password',
@@ -312,6 +331,19 @@ export async function forgotPassword(
         </div>
       `,
     });
+
+    if (resendError) {
+      console.error(
+        'Resend forgot-password delivery error:',
+        resendError.name,
+        '-',
+        resendError.message,
+      );
+      res.status(502).json({
+        message: 'Unable to send password reset email right now. Please try again shortly.',
+      });
+      return;
+    }
 
     res.status(200).json({
       message: 'If an account exists, a reset link has been sent to your email.',

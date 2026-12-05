@@ -4,10 +4,16 @@ import { CategoryBudget } from '../models/CategoryBudget';
 import { Goal } from '../models/Goal';
 import { Income, PaySchedule } from '../models/Income';
 import { PaycheckPlan } from '../models/PaycheckPlan';
-import { requireUserId } from '../utils/controllerHelpers';
+import {
+  handleValidationError,
+  requireUserId,
+  requireValidId,
+} from '../utils/controllerHelpers';
 import {
   fromCents,
+  parseAndClampUtcDate,
   resolveEffectiveNextDueDate,
+  resolveNextPayDateMs,
   roundCurrency,
   sumCurrency,
   toCents,
@@ -55,10 +61,11 @@ export async function getPaycheckPlanSuggestion(
     const primaryIncome = incomes.length > 0 ? incomes[0] : null;
     const paycheckAmount = primaryIncome ? roundCurrency(primaryIncome.amount) : 0;
     const paySchedule: PaySchedule = primaryIncome ? primaryIncome.paySchedule : 'biweekly';
-    const payDate = primaryIncome ? primaryIncome.nextPayDate : now;
+    const nextPayDateMs = primaryIncome
+      ? resolveNextPayDateMs(primaryIncome, todayStartMs)
+      : todayStartMs;
+    const payDate = new Date(nextPayDateMs);
     const cadenceDivisor = CADENCE_DIVISORS[paySchedule] ?? 2;
-
-    const nextPayDateMs = payDate.getTime();
 
     // 1. Reserved upcoming & overdue bills before next payday
     const unpaidBills = allBills.filter((bill) => !bill.isPaid);
@@ -140,7 +147,7 @@ export async function getPaycheckPlanSuggestion(
             sourceName: primaryIncome.sourceName,
             amount: primaryIncome.amount,
             paySchedule: primaryIncome.paySchedule,
-            nextPayDate: primaryIncome.nextPayDate.toISOString(),
+            nextPayDate: payDate.toISOString(),
           }
         : null,
       paycheckAmount,
@@ -181,9 +188,31 @@ export async function createPaycheckPlan(
       remainingUnallocated,
     } = req.body;
 
-    if (paycheckAmount === undefined || Number(paycheckAmount) <= 0) {
+    if (paycheckAmount === undefined || !Number.isFinite(Number(paycheckAmount)) || Number(paycheckAmount) <= 0) {
       res.status(400).json({ message: 'Paycheck amount must be greater than $0' });
       return;
+    }
+
+    let validatedIncomeId: string | undefined;
+    if (incomeId !== undefined && incomeId !== null && incomeId !== '') {
+      const validId = requireValidId(String(incomeId), res);
+      if (!validId) return;
+      validatedIncomeId = validId;
+    }
+
+    let targetPayDate: Date;
+    if (payDate !== undefined && payDate !== null && payDate !== '') {
+      const parsedDate = parseAndClampUtcDate(payDate);
+      if (!parsedDate) {
+        res.status(400).json({ message: 'Invalid payDate value' });
+        return;
+      }
+      targetPayDate = parsedDate;
+    } else {
+      const now = new Date();
+      targetPayDate = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+      );
     }
 
     const sanitizedCategories = Array.isArray(categoryAllocations)
@@ -193,7 +222,6 @@ export async function createPaycheckPlan(
         }))
       : [];
 
-    const targetPayDate = payDate ? new Date(payDate) : new Date();
     const startOfDay = new Date(
       Date.UTC(targetPayDate.getUTCFullYear(), targetPayDate.getUTCMonth(), targetPayDate.getUTCDate()),
     );
@@ -216,7 +244,9 @@ export async function createPaycheckPlan(
     });
 
     if (existingPlan) {
-      existingPlan.incomeId = incomeId || existingPlan.incomeId;
+      if (validatedIncomeId) {
+        existingPlan.incomeId = validatedIncomeId as unknown as typeof existingPlan.incomeId;
+      }
       existingPlan.payDate = targetPayDate;
       existingPlan.paycheckAmount = roundCurrency(Number(paycheckAmount));
       existingPlan.reservedBillsTotal = Math.max(0, roundCurrency(Number(reservedBillsTotal) || 0));
@@ -232,7 +262,7 @@ export async function createPaycheckPlan(
 
     const plan = await PaycheckPlan.create({
       userId,
-      incomeId: incomeId || undefined,
+      incomeId: validatedIncomeId,
       payDate: targetPayDate,
       paycheckAmount: roundCurrency(Number(paycheckAmount)),
       reservedBillsTotal: Math.max(0, roundCurrency(Number(reservedBillsTotal) || 0)),
@@ -244,6 +274,7 @@ export async function createPaycheckPlan(
 
     res.status(201).json(plan);
   } catch (error) {
+    if (handleValidationError(error, res)) return;
     next(error);
   }
 }
@@ -260,7 +291,9 @@ export async function deletePaycheckPlan(
     const userId = requireUserId(req, res);
     if (!userId) return;
 
-    const { id } = req.params;
+    const id = requireValidId(req.params.id, res);
+    if (!id) return;
+
     const plan = await PaycheckPlan.findOneAndDelete({ _id: id, userId });
     if (!plan) {
       res.status(404).json({ message: 'Paycheck plan not found' });
@@ -269,6 +302,7 @@ export async function deletePaycheckPlan(
 
     res.status(200).json({ message: 'Paycheck plan deleted successfully', id });
   } catch (error) {
+    if (handleValidationError(error, res)) return;
     next(error);
   }
 }

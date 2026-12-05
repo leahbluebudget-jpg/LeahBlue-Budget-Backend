@@ -10,6 +10,7 @@ import {
   fromCents,
   getUtcWeekBounds,
   resolveEffectiveNextDueDate,
+  resolveNextPayDateMs,
   roundCurrency,
   sumCurrency,
   toCents,
@@ -103,68 +104,6 @@ function countPaychecksInRange(
   }
 
   return count;
-}
-
-/**
- * Resolves the next upcoming paycheck UTC date (>= todayStartMs) for an income source.
- */
-function resolveNextPayDateMs(income: IIncome, todayStartMs: number): number {
-  const anchor = income.nextPayDate;
-  const anchorMs = Date.UTC(
-    anchor.getUTCFullYear(),
-    anchor.getUTCMonth(),
-    anchor.getUTCDate(),
-  );
-
-  if (anchorMs >= todayStartMs) {
-    return anchorMs;
-  }
-
-  if (income.paySchedule === 'irregular') {
-    return anchorMs;
-  }
-
-  if (income.paySchedule === 'weekly' || income.paySchedule === 'biweekly') {
-    const stepMs = (income.paySchedule === 'weekly' ? 7 : 14) * MS_PER_DAY;
-    const stepsForward = Math.ceil((todayStartMs - anchorMs) / stepMs);
-    return anchorMs + stepsForward * stepMs;
-  }
-
-  const today = new Date(todayStartMs);
-  const y = today.getUTCFullYear();
-  let m = today.getUTCMonth();
-  const anchorDay = anchor.getUTCDate();
-
-  if (income.paySchedule === 'twice-monthly') {
-    const d1 =
-      typeof income.firstPayDay === 'number'
-        ? income.firstPayDay
-        : anchorDay <= 15
-          ? anchorDay
-          : anchorDay - 15;
-    const d2 =
-      typeof income.secondPayDay === 'number'
-        ? income.secondPayDay
-        : d1 + 15 <= 31
-          ? d1 + 15
-          : d1;
-    const firstDay = Math.min(d1, d2);
-    const secondDay = Math.max(d1, d2);
-
-    for (let offset = 0; offset < 3; offset += 1) {
-      const firstCandidate = buildClampedUtcDateMs(y, m + offset, firstDay);
-      if (firstCandidate >= todayStartMs) return firstCandidate;
-
-      const secondCandidate = buildClampedUtcDateMs(y, m + offset, secondDay);
-      if (secondCandidate >= todayStartMs) return secondCandidate;
-    }
-  }
-
-  while (true) {
-    const candidate = buildClampedUtcDateMs(y, m, anchorDay);
-    if (candidate >= todayStartMs) return candidate;
-    m += 1;
-  }
 }
 
 /**
@@ -577,7 +516,7 @@ export async function getWeeklyCheckIn(
 
     const currentMonthSavings = calculateCurrentMonthSavings(goals, monthStartMs, monthEndMs);
     const remainingBudget = calculateRemainingBudget(
-      currentMonthIncome,
+      incomeReceivedThisMonth,
       fromCents(currentMonthExpensesCents),
       unlinkedPaidBillsThisMonth,
       upcomingBillsTotal,

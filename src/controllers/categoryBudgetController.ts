@@ -1,15 +1,12 @@
 import { NextFunction, Request, Response } from 'express';
+import { Types } from 'mongoose';
 import { CategoryBudget } from '../models/CategoryBudget';
 import {
   handleValidationError,
-  pickDefinedFields,
   requireUserId,
   requireValidId,
 } from '../utils/controllerHelpers';
-
-function roundCurrency(value: number): number {
-  return Math.round(Number(value || 0) * 100) / 100;
-}
+import { roundCurrency } from '../utils/financeUtils';
 
 function parsePayload(body: Record<string, unknown>) {
   const name =
@@ -175,15 +172,37 @@ export async function syncCategoryBudgets(
       return;
     }
 
-    const cleaned = (rawBudgets as Record<string, unknown>[])
-      .map((item: Record<string, unknown>) => parsePayload(item))
-      .filter((item: { name: string; monthlyTarget: number }) => Boolean(item.name))
-      .map((item: { name: string; monthlyTarget: number }) => ({ ...item, userId }));
+    const dedupMap = new Map<string, { name: string; monthlyTarget: number }>();
+    for (const item of rawBudgets as Record<string, unknown>[]) {
+      const parsed = parsePayload(item);
+      if (!parsed.name) continue;
+      dedupMap.set(parsed.name.toLowerCase(), parsed);
+    }
 
-    await CategoryBudget.deleteMany({ userId });
-    const inserted = cleaned.length > 0 ? await CategoryBudget.insertMany(cleaned) : [];
+    const deduped = Array.from(dedupMap.values());
+    const keptNames = deduped.map((item) => item.name);
 
-    res.status(200).json(inserted);
+    if (deduped.length > 0) {
+      const userObjectId = new Types.ObjectId(userId);
+      await CategoryBudget.bulkWrite(
+        deduped.map((item) => ({
+          updateOne: {
+            filter: { userId: userObjectId, name: item.name },
+            update: {
+              $set: { userId: userObjectId, name: item.name, monthlyTarget: item.monthlyTarget },
+            },
+            upsert: true,
+          },
+        })),
+      );
+    }
+
+    await CategoryBudget.deleteMany(
+      keptNames.length > 0 ? { userId, name: { $nin: keptNames } } : { userId },
+    );
+
+    const synced = await CategoryBudget.find({ userId }).sort({ createdAt: 1 });
+    res.status(200).json(synced);
   } catch (error) {
     next(error);
   }

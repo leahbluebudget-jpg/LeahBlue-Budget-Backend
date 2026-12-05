@@ -6,6 +6,7 @@ import {
   requireUserId,
   requireValidId,
 } from '../utils/controllerHelpers';
+import { parseAndClampUtcDate, roundCurrency } from '../utils/financeUtils';
 
 const GOAL_FIELDS = [
   'name',
@@ -15,8 +16,23 @@ const GOAL_FIELDS = [
   'monthlyContribution',
 ] as const;
 
-function roundCurrency(value: number): number {
-  return Math.round(value * 100) / 100;
+function normalizeGoalPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const normalized = { ...payload };
+  for (const field of ['targetAmount', 'savedAmount', 'monthlyContribution'] as const) {
+    if (normalized[field] !== undefined) {
+      const num = Number(normalized[field]);
+      if (Number.isFinite(num)) {
+        normalized[field] = roundCurrency(num);
+      }
+    }
+  }
+  if (normalized.targetDate && normalized.targetDate !== '') {
+    const parsed = parseAndClampUtcDate(normalized.targetDate);
+    if (parsed) {
+      normalized.targetDate = parsed;
+    }
+  }
+  return normalized;
 }
 
 /**
@@ -50,7 +66,7 @@ export async function createGoal(
     const userId = requireUserId(req, res);
     if (!userId) return;
 
-    const payload = pickDefinedFields(req.body, GOAL_FIELDS);
+    const payload = normalizeGoalPayload(pickDefinedFields(req.body, GOAL_FIELDS));
     if (payload.targetDate === '' || payload.targetDate === null) {
       delete payload.targetDate;
     }
@@ -79,7 +95,7 @@ export async function updateGoal(
     const id = requireValidId(req.params.id, res);
     if (!id) return;
 
-    const updates = pickDefinedFields(req.body, GOAL_FIELDS);
+    const updates = normalizeGoalPayload(pickDefinedFields(req.body, GOAL_FIELDS));
     const hasContribution = req.body?.contribution !== undefined;
 
     if (Object.keys(updates).length === 0 && !hasContribution) {
@@ -94,12 +110,13 @@ export async function updateGoal(
     }
 
     if (hasContribution) {
-      const contribution = Number(req.body.contribution);
-      if (!Number.isFinite(contribution)) {
+      const rawContribution = Number(req.body.contribution);
+      if (!Number.isFinite(rawContribution)) {
         res.status(400).json({ message: 'Contribution must be a valid number' });
         return;
       }
 
+      const contribution = roundCurrency(rawContribution);
       const nextSavedAmount = roundCurrency(existingGoal.savedAmount + contribution);
       if (nextSavedAmount < 0) {
         res.status(400).json({ message: 'Saved amount cannot be negative' });
@@ -120,7 +137,7 @@ export async function updateGoal(
       updateQuery.$set = updates;
     }
     if (hasContribution) {
-      const contribution = Number(req.body.contribution);
+      const contribution = roundCurrency(Number(req.body.contribution));
       updateQuery.$push = {
         contributions: { amount: contribution, date: new Date() },
       };

@@ -1,4 +1,5 @@
 import { NextFunction, Request, Response } from 'express';
+import { Bill } from '../models/Bill';
 import { Expense } from '../models/Expense';
 import {
   handleValidationError,
@@ -6,8 +7,30 @@ import {
   requireUserId,
   requireValidId,
 } from '../utils/controllerHelpers';
+import {
+  parseAndClampUtcDate,
+  resolveEffectiveDateForMonth,
+  roundCurrency,
+} from '../utils/financeUtils';
 
 const EXPENSE_FIELDS = ['description', 'amount', 'category', 'date', 'note'] as const;
+
+function normalizeExpensePayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const normalized = { ...payload };
+  if (normalized.amount !== undefined) {
+    const num = Number(normalized.amount);
+    if (Number.isFinite(num)) {
+      normalized.amount = roundCurrency(num);
+    }
+  }
+  if (normalized.date !== undefined) {
+    const parsedDate = parseAndClampUtcDate(normalized.date);
+    if (parsedDate) {
+      normalized.date = parsedDate;
+    }
+  }
+  return normalized;
+}
 
 /**
  * Lists all expense records belonging to the authenticated user.
@@ -67,7 +90,7 @@ export async function createExpense(
     const userId = requireUserId(req, res);
     if (!userId) return;
 
-    const payload = pickDefinedFields(req.body, EXPENSE_FIELDS);
+    const payload = normalizeExpensePayload(pickDefinedFields(req.body, EXPENSE_FIELDS));
     const expense = await Expense.create({ ...payload, userId });
 
     res.status(201).json(expense);
@@ -92,11 +115,13 @@ export async function updateExpense(
     const id = requireValidId(req.params.id, res);
     if (!id) return;
 
-    const updates = pickDefinedFields(req.body, EXPENSE_FIELDS);
-    if (Object.keys(updates).length === 0) {
+    const rawUpdates = pickDefinedFields(req.body, EXPENSE_FIELDS);
+    if (Object.keys(rawUpdates).length === 0) {
       res.status(400).json({ message: 'No valid fields provided for update' });
       return;
     }
+
+    const updates = normalizeExpensePayload(rawUpdates);
 
     const expense = await Expense.findOneAndUpdate(
       { _id: id, userId },
@@ -118,6 +143,8 @@ export async function updateExpense(
 
 /**
  * Deletes an expense record owned by the authenticated user.
+ * If the expense was auto-created from a bill payment (`expense.billId`), removes the matching
+ * paymentHistory entry and rolls back the bill's cycle if it was the most recent payment.
  */
 export async function deleteExpense(
   req: Request,
@@ -135,6 +162,47 @@ export async function deleteExpense(
     if (!expense) {
       res.status(404).json({ message: 'Expense record not found' });
       return;
+    }
+
+    if (expense.billId) {
+      const bill = await Bill.findOne({ _id: expense.billId, userId });
+      if (bill) {
+        const now = new Date();
+        const history = Array.isArray(bill.paymentHistory) ? bill.paymentHistory : [];
+        const matchIdx = history.findIndex(
+          (entry) => entry.expenseId && entry.expenseId.toString() === expense._id.toString(),
+        );
+
+        if (matchIdx !== -1) {
+          const isMostRecent = matchIdx === history.length - 1;
+          const [removed] = history.splice(matchIdx, 1);
+          bill.paymentHistory = history;
+
+          if (isMostRecent) {
+            bill.isPaid = false;
+            if (typeof removed.previousDueDay === 'number') {
+              bill.dueDate = removed.previousDueDay;
+            }
+            if (removed.previousDueDate) {
+              bill.nextDueDate = new Date(removed.previousDueDate);
+            } else if (bill.frequency !== 'one-time') {
+              bill.nextDueDate = resolveEffectiveDateForMonth(
+                bill.dueDate,
+                now.getUTCFullYear(),
+                now.getUTCMonth(),
+              );
+            }
+            bill.lastPaidDate =
+              history.length > 0 ? history[history.length - 1].paidAt : null;
+          }
+
+          await bill.save();
+        } else if (bill.frequency === 'one-time' && bill.isPaid) {
+          bill.isPaid = false;
+          bill.lastPaidDate = null;
+          await bill.save();
+        }
+      }
     }
 
     res.status(200).json({ message: 'Expense record deleted successfully' });

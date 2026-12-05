@@ -1,11 +1,15 @@
 import cors, { CorsOptions } from 'cors';
 import express from 'express';
+import helmet from 'helmet';
 import { connectDB } from './config/db';
 import { env, getAllowedOrigins, getPrimaryFrontendUrl, normalizeOrigin } from './config/env';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import routes from './routes';
 
 const app = express();
+
+// Trust Render's reverse proxy so express-rate-limit reads real client IPs accurately
+app.set('trust proxy', 1);
 
 const allowedOrigins = getAllowedOrigins();
 const allowedOriginSet = new Set(allowedOrigins);
@@ -32,6 +36,7 @@ const corsOptions: CorsOptions = {
   optionsSuccessStatus: 204,
 };
 
+app.use(helmet());
 app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
 app.use(express.json());
