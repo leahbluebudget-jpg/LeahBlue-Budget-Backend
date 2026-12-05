@@ -9,6 +9,7 @@ import {
   calculatePercentage,
   fromCents,
   getUtcWeekBounds,
+  resolveEffectiveNextDueDate,
   roundCurrency,
   sumCurrency,
   toCents,
@@ -167,30 +168,19 @@ function resolveNextPayDateMs(income: IIncome, todayStartMs: number): number {
 }
 
 /**
- * Resolves the due date for a bill.
- * If an unpaid bill's due date in the current month has already passed, keeps it in the
- * current cycle and flags it as overdue so it must still be prepared for immediately.
+ * Resolves the effective due date for a bill using its persisted `nextDueDate`
+ * (or legacy `lastPaidDate` fallback) via `resolveEffectiveNextDueDate`.
+ * If an unpaid bill's effective due date has already passed, flags it as overdue.
  */
 function resolveNextBillDueDateMs(
-  dueDay: number,
-  todayYear: number,
-  todayMonth: number,
+  bill: IBill,
+  now: Date,
   todayStartMs: number,
-  isPaid: boolean = false,
 ): { dueMs: number; isOverdue: boolean } {
-  const thisMonthCandidate = buildClampedUtcDateMs(todayYear, todayMonth, dueDay);
-
-  if (thisMonthCandidate < todayStartMs) {
-    if (!isPaid) {
-      return { dueMs: thisMonthCandidate, isOverdue: true };
-    }
-    return {
-      dueMs: buildClampedUtcDateMs(todayYear, todayMonth + 1, dueDay),
-      isOverdue: false,
-    };
-  }
-
-  return { dueMs: thisMonthCandidate, isOverdue: false };
+  const effectiveDueDate = resolveEffectiveNextDueDate(bill, now);
+  const dueMs = effectiveDueDate.getTime();
+  const isOverdue = !bill.isPaid && dueMs < todayStartMs;
+  return { dueMs, isOverdue };
 }
 
 function serializeUpcomingBill(bill: IBill, dueMs: number, isOverdue: boolean) {
@@ -242,8 +232,7 @@ function calculateReceivedMonthlyIncome(
 function computeUpcomingBills(
   incomes: IIncome[],
   unpaidBills: IBill[],
-  year: number,
-  month: number,
+  now: Date,
   todayStartMs: number,
 ) {
   const earliestNextPayDateMs =
@@ -252,13 +241,7 @@ function computeUpcomingBills(
       : null;
 
   const resolvedUnpaid = unpaidBills.map((bill) => {
-    const { dueMs, isOverdue } = resolveNextBillDueDateMs(
-      bill.dueDate,
-      year,
-      month,
-      todayStartMs,
-      bill.isPaid,
-    );
+    const { dueMs, isOverdue } = resolveNextBillDueDateMs(bill, now, todayStartMs);
     return { bill, dueMs, isOverdue };
   });
 
@@ -434,7 +417,7 @@ export async function getDashboardSummary(
       .sort((a, b) => b.total - a.total);
 
     const { earliestNextPayDateMs, upcomingBills, upcomingBillsTotal } =
-      computeUpcomingBills(incomes, unpaidBills, year, month, todayStartMs);
+      computeUpcomingBills(incomes, unpaidBills, now, todayStartMs);
 
     const totalSavingsContributions = calculateCurrentMonthSavings(
       goals,
@@ -524,13 +507,7 @@ export async function getWeeklyCheckIn(
 
     const billsDueNext7Days = unpaidBills
       .map((bill) => {
-        const { dueMs, isOverdue } = resolveNextBillDueDateMs(
-          bill.dueDate,
-          year,
-          month,
-          todayStartMs,
-          bill.isPaid,
-        );
+        const { dueMs, isOverdue } = resolveNextBillDueDateMs(bill, now, todayStartMs);
         return { bill, dueMs, isOverdue };
       })
       .filter(({ dueMs, isOverdue }) => isOverdue || (dueMs >= todayStartMs && dueMs <= next7DaysEndMs))
@@ -562,8 +539,7 @@ export async function getWeeklyCheckIn(
     const { upcomingBillsTotal } = computeUpcomingBills(
       incomes,
       unpaidBills,
-      year,
-      month,
+      now,
       todayStartMs,
     );
 

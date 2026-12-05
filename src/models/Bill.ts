@@ -14,6 +14,8 @@ export interface IBillPaymentHistory {
   paidAt: Date;
   amount: number;
   expenseId?: Types.ObjectId;
+  previousDueDate?: Date;
+  previousDueDay?: number;
 }
 
 export interface IBill extends Document {
@@ -21,10 +23,11 @@ export interface IBill extends Document {
   name: string;
   amount: number;
   dueDate: number;
+  nextDueDate?: Date;
   frequency: BillFrequency;
   category: string;
   isPaid: boolean;
-  lastPaidDate?: Date;
+  lastPaidDate?: Date | null;
   paymentHistory?: IBillPaymentHistory[];
   createdAt: Date;
   updatedAt: Date;
@@ -58,6 +61,9 @@ const billSchema = new Schema<IBill>(
         message: 'dueDate must be a whole day of the month between 1 and 31',
       },
     },
+    nextDueDate: {
+      type: Date,
+    },
     frequency: {
       type: String,
       enum: BILL_FREQUENCIES,
@@ -74,6 +80,7 @@ const billSchema = new Schema<IBill>(
     },
     lastPaidDate: {
       type: Date,
+      default: null,
     },
     paymentHistory: [
       {
@@ -88,6 +95,12 @@ const billSchema = new Schema<IBill>(
         expenseId: {
           type: Schema.Types.ObjectId,
           ref: 'Expense',
+        },
+        previousDueDate: {
+          type: Date,
+        },
+        previousDueDay: {
+          type: Number,
         },
       },
     ],

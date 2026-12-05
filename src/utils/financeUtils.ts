@@ -142,3 +142,131 @@ export function getUtcWeekBounds(referenceDate: Date): {
   return { weekStartMs, weekEndMs, todayStartMs, todayEndMs };
 }
 
+export type BillScheduleFrequency = 'one-time' | 'weekly' | 'biweekly' | 'monthly' | 'yearly';
+
+export interface BillScheduleLike {
+  dueDate: number;
+  frequency: BillScheduleFrequency;
+  isPaid: boolean;
+  nextDueDate?: Date | string | null;
+  lastPaidDate?: Date | string | null;
+}
+
+/**
+ * Advances a bill's due date by one billing cycle from `currentDueDate`,
+ * anchoring monthly/yearly clamping on the original `anchorDueDay` (1-31)
+ * so month-end dates (e.g., 31st -> Feb 28 -> Mar 31) never drift permanently.
+ */
+export function advanceBillDueDate(
+  currentDueDate: Date,
+  anchorDueDay: number,
+  frequency: BillScheduleFrequency,
+  now: Date = new Date(),
+): Date {
+  const baseYear = currentDueDate.getUTCFullYear();
+  const baseMonth = currentDueDate.getUTCMonth();
+  const baseDay = currentDueDate.getUTCDate();
+  const baseStartMs = Date.UTC(baseYear, baseMonth, baseDay);
+  const todayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+
+  if (frequency === 'monthly') {
+    return buildClampedUtcDate(baseYear, baseMonth + 1, anchorDueDay);
+  }
+
+  if (frequency === 'yearly') {
+    return buildClampedUtcDate(baseYear + 1, baseMonth, anchorDueDay);
+  }
+
+  if (frequency === 'weekly' || frequency === 'biweekly') {
+    const stepMs = (frequency === 'weekly' ? 7 : 14) * MS_PER_DAY;
+    let nextMs = baseStartMs + stepMs;
+    while (nextMs <= todayStartMs) {
+      nextMs += stepMs;
+    }
+    return new Date(nextMs);
+  }
+
+  return new Date(baseStartMs);
+}
+
+/**
+ * Resolves the effective UTC-midnight next due date for a bill.
+ * - Uses persisted `bill.nextDueDate` when present.
+ * - Legacy fallback: if `bill.nextDueDate` is missing on an existing recurring bill,
+ *   checks whether `bill.lastPaidDate` already covers the current billing cycle and,
+ *   if so, returns the rolled-forward next cycle date instead of rebuilding the current month.
+ */
+export function resolveEffectiveNextDueDate(
+  bill: BillScheduleLike,
+  now: Date = new Date(),
+): Date {
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+  const todayStartMs = Date.UTC(year, month, now.getUTCDate());
+
+  if (bill.nextDueDate) {
+    const parsed = parseAndClampUtcDate(bill.nextDueDate);
+    if (parsed) {
+      return parsed;
+    }
+  }
+
+  const currentMonthDue = buildClampedUtcDate(year, month, bill.dueDate);
+
+  if (bill.frequency !== 'one-time' && bill.lastPaidDate) {
+    const lastPaid = new Date(bill.lastPaidDate);
+    if (!Number.isNaN(lastPaid.getTime())) {
+      const lastPaidYear = lastPaid.getUTCFullYear();
+      const lastPaidMonth = lastPaid.getUTCMonth();
+      const lastPaidStartMs = Date.UTC(lastPaidYear, lastPaidMonth, lastPaid.getUTCDate());
+
+      if (bill.frequency === 'monthly') {
+        const lastPaidMonthIdx = lastPaidYear * 12 + lastPaidMonth;
+        const currentMonthIdx = year * 12 + month;
+        if (lastPaidMonthIdx >= currentMonthIdx) {
+          return buildClampedUtcDate(year, month + 1, bill.dueDate);
+        }
+      } else if (bill.frequency === 'yearly') {
+        if (lastPaidYear >= year) {
+          return buildClampedUtcDate(year + 1, month, bill.dueDate);
+        }
+      } else if (bill.frequency === 'weekly' || bill.frequency === 'biweekly') {
+        const stepMs = (bill.frequency === 'weekly' ? 7 : 14) * MS_PER_DAY;
+        if (
+          lastPaidStartMs >= currentMonthDue.getTime() - stepMs &&
+          lastPaidStartMs <= todayStartMs
+        ) {
+          return advanceBillDueDate(currentMonthDue, bill.dueDate, bill.frequency, now);
+        }
+      }
+    }
+  }
+
+  return currentMonthDue;
+}
+
+/**
+ * Determines whether a recurring bill has already been paid for the current calendar month/cycle.
+ * Strictly requires `bill.lastPaidDate` AND `effectiveNextDueDate` in a later calendar month than `now`,
+ * preventing newly-created unpaid bills from falsely showing as paid while keeping upcoming
+ * same-month weekly/biweekly obligations in the current-month unpaid total.
+ */
+export function isBillPaidForCurrentCycle(
+  bill: BillScheduleLike,
+  effectiveNextDueDate: Date,
+  now: Date = new Date(),
+): boolean {
+  if (bill.frequency === 'one-time') {
+    return Boolean(bill.isPaid);
+  }
+  if (!bill.lastPaidDate) {
+    return false;
+  }
+
+  const nowMonthIdx = now.getUTCFullYear() * 12 + now.getUTCMonth();
+  const dueMonthIdx =
+    effectiveNextDueDate.getUTCFullYear() * 12 + effectiveNextDueDate.getUTCMonth();
+
+  return dueMonthIdx > nowMonthIdx;
+}
+

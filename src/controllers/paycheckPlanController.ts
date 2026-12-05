@@ -6,10 +6,8 @@ import { Income, PaySchedule } from '../models/Income';
 import { PaycheckPlan } from '../models/PaycheckPlan';
 import { requireUserId } from '../utils/controllerHelpers';
 import {
-  buildClampedUtcDateMs,
-  clampDayToMonth,
   fromCents,
-  resolveEffectiveDateForMonth,
+  resolveEffectiveNextDueDate,
   roundCurrency,
   sumCurrency,
   toCents,
@@ -66,16 +64,16 @@ export async function getPaycheckPlanSuggestion(
     const unpaidBills = allBills.filter((bill) => !bill.isPaid);
     const reservedBills = unpaidBills
       .map((bill) => {
-        const effectiveDay = clampDayToMonth(bill.dueDate, year, month);
-        const thisMonthCandidate = buildClampedUtcDateMs(year, month, effectiveDay);
-        const isOverdue = thisMonthCandidate < todayStartMs;
-        const dueMs = thisMonthCandidate;
+        const effectiveDueDate = resolveEffectiveNextDueDate(bill, now);
+        const dueMs = effectiveDueDate.getTime();
+        const isOverdue = dueMs < todayStartMs;
         return {
           _id: bill._id,
           name: bill.name,
           amount: roundCurrency(bill.amount),
           category: bill.category,
           dueDate: bill.dueDate,
+          nextDueDate: effectiveDueDate.toISOString(),
           isOverdue,
           dueMs,
         };
@@ -88,6 +86,7 @@ export async function getPaycheckPlanSuggestion(
         amount: item.amount,
         category: item.category,
         dueDate: item.dueDate,
+        nextDueDate: item.nextDueDate,
         isOverdue: item.isOverdue,
       }));
 
