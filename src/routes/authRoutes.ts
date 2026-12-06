@@ -6,6 +6,7 @@ import {
   register,
   resetPassword,
   verifyActivationToken,
+  verifyResetToken,
 } from '../controllers/authController';
 
 const router = Router();
@@ -32,6 +33,7 @@ router.post('/register', authLimiter, register);
 router.get('/verify-token/:token', authLimiter, verifyActivationToken);
 router.post('/login', authLimiter, login);
 router.post('/forgot-password', forgotPasswordLimiter, forgotPassword);
+router.get('/verify-reset-token/:token', authLimiter, verifyResetToken);
 router.post('/reset-password/:token', authLimiter, resetPassword);
 
 export default router;

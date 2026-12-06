@@ -8,6 +8,22 @@ import { AccessKey } from '../models/AccessKey';
 import { IUser, User } from '../models/User';
 
 const SALT_ROUNDS = 10;
+const MIN_PASSWORD_LENGTH = 15;
+const MAX_PASSWORD_BYTES = 72;
+
+function validateNewPassword(password: string): string | null {
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return `Password must be at least ${MIN_PASSWORD_LENGTH} characters long. Tip: a 3-4 word passphrase is easy to remember and secure.`;
+  }
+  if (Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES) {
+    return `Password is too long (maximum ${MAX_PASSWORD_BYTES} UTF-8 bytes). Please shorten your passphrase slightly.`;
+  }
+  return null;
+}
+
+function hashResetToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
 
 function signAuthToken(user: IUser): string {
   if (!env.jwtSecret) {
@@ -59,8 +75,9 @@ export async function register(
       return;
     }
 
-    if (password.length < 6) {
-      res.status(400).json({ message: 'Password must be at least 6 characters long' });
+    const passwordError = validateNewPassword(password);
+    if (passwordError) {
+      res.status(400).json({ message: passwordError });
       return;
     }
 
@@ -288,10 +305,11 @@ export async function forgotPassword(
       return;
     }
 
-    const token = crypto.randomBytes(32).toString('hex');
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const hashedToken = hashResetToken(rawToken);
     const expires = new Date(Date.now() + 3600000); // 1 hour
 
-    user.resetPasswordToken = token;
+    user.resetPasswordToken = hashedToken;
     user.resetPasswordExpires = expires;
     await user.save();
 
@@ -304,7 +322,7 @@ export async function forgotPassword(
 
     const resend = new Resend(resendApiKey);
     const frontendBase = getPrimaryFrontendUrl();
-    const resetUrl = `${frontendBase}/reset-password/${token}`;
+    const resetUrl = `${frontendBase}/reset-password/${rawToken}`;
     const fromAddress = getEmailFrom();
 
     const { error: resendError } = await resend.emails.send({
@@ -354,6 +372,47 @@ export async function forgotPassword(
 }
 
 /**
+ * Validates a password reset token on page load before showing the reset form.
+ */
+export async function verifyResetToken(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const rawTokenParam = req.params.token;
+    const rawToken = typeof rawTokenParam === 'string' ? rawTokenParam.trim() : '';
+
+    if (!rawToken) {
+      res.status(400).json({
+        valid: false,
+        message: 'This password reset link is invalid or has expired. Please request a new reset link.',
+      });
+      return;
+    }
+
+    const hashedToken = hashResetToken(rawToken);
+    const user = await User.findOne({
+      resetPasswordToken: { $in: [hashedToken, rawToken] },
+      resetPasswordExpires: { $gt: new Date() },
+      hasPaidAccess: true,
+    });
+
+    if (!user) {
+      res.status(400).json({
+        valid: false,
+        message: 'This password reset link is invalid, expired, or has already been used. Please request a new reset link.',
+      });
+      return;
+    }
+
+    res.status(200).json({ valid: true });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * Resets the user's password using the token sent via email.
  */
 export async function resetPassword(
@@ -362,26 +421,32 @@ export async function resetPassword(
   next: NextFunction,
 ): Promise<void> {
   try {
-    const { token } = req.params;
+    const rawTokenParam = req.params.token;
+    const rawToken = typeof rawTokenParam === 'string' ? rawTokenParam.trim() : '';
     const { password } = req.body ?? {};
 
-    if (!token || typeof password !== 'string') {
+    if (!rawToken || typeof password !== 'string') {
       res.status(400).json({ message: 'Token and new password are required' });
       return;
     }
 
-    if (password.length < 6) {
-      res.status(400).json({ message: 'Password must be at least 6 characters long' });
+    const passwordError = validateNewPassword(password);
+    if (passwordError) {
+      res.status(400).json({ message: passwordError });
       return;
     }
 
+    const hashedToken = hashResetToken(rawToken);
     const user = await User.findOne({
-      resetPasswordToken: token,
+      resetPasswordToken: { $in: [hashedToken, rawToken] },
       resetPasswordExpires: { $gt: new Date() },
+      hasPaidAccess: true,
     });
 
     if (!user) {
-      res.status(400).json({ message: 'Invalid or expired password reset link' });
+      res.status(400).json({
+        message: 'This password reset link is invalid, expired, or has already been used. Please request a new reset link.',
+      });
       return;
     }
 
@@ -392,7 +457,7 @@ export async function resetPassword(
     await user.save();
 
     res.status(200).json({
-      message: 'Password reset successfully. You can now log in with your new password.',
+      message: 'Password reset successfully. Please sign in with your email and new password.',
     });
   } catch (error) {
     next(error);

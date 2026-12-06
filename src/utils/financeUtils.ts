@@ -350,3 +350,58 @@ export function resolveNextPayDateMs(
   }
 }
 
+/**
+ * Resolves the *following* paycheck UTC date strictly after `payDateMs`
+ * based on the user's income pay schedule. Used to define a paycheck's
+ * bill coverage window (`payDateMs` through `followingPayDateMs - 1 day`).
+ */
+export function resolveFollowingPayDateMs(
+  income: IncomeScheduleLike | null | undefined,
+  payDateMs: number,
+): number {
+  const paySchedule: IncomeScheduleFrequency = income?.paySchedule ?? 'biweekly';
+
+  if (paySchedule === 'weekly') {
+    return payDateMs + 7 * MS_PER_DAY;
+  }
+
+  if (paySchedule === 'biweekly' || paySchedule === 'irregular') {
+    return payDateMs + 14 * MS_PER_DAY;
+  }
+
+  const payDate = new Date(payDateMs);
+  const y = payDate.getUTCFullYear();
+  const m = payDate.getUTCMonth();
+  const anchorDay = income?.nextPayDate
+    ? income.nextPayDate.getUTCDate()
+    : payDate.getUTCDate();
+
+  if (paySchedule === 'twice-monthly') {
+    const d1 =
+      typeof income?.firstPayDay === 'number'
+        ? income.firstPayDay
+        : anchorDay <= 15
+          ? anchorDay
+          : anchorDay - 15;
+    const d2 =
+      typeof income?.secondPayDay === 'number'
+        ? income.secondPayDay
+        : d1 + 15 <= 31
+          ? d1 + 15
+          : d1;
+    const firstDay = Math.min(d1, d2);
+    const secondDay = Math.max(d1, d2);
+
+    for (let offset = 0; offset < 3; offset += 1) {
+      const firstCandidate = buildClampedUtcDateMs(y, m + offset, firstDay);
+      if (firstCandidate > payDateMs) return firstCandidate;
+
+      const secondCandidate = buildClampedUtcDateMs(y, m + offset, secondDay);
+      if (secondCandidate > payDateMs) return secondCandidate;
+    }
+  }
+
+  // Monthly: advance one calendar month anchored on anchorDay
+  return buildClampedUtcDateMs(y, m + 1, anchorDay);
+}
+

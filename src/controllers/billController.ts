@@ -323,48 +323,62 @@ export async function markBillAsPaid(
       return;
     } else {
       // Unmarking as paid / undoing payment
-      if (bill.frequency === 'one-time') {
-        bill.isPaid = false;
-        await Expense.deleteMany({ billId: bill._id, userId });
-        if (bill.paymentHistory && bill.paymentHistory.length > 0) {
-          const lastPayment = bill.paymentHistory.pop();
-          if (lastPayment?.previousDueDate) {
-            bill.nextDueDate = new Date(lastPayment.previousDueDate);
-          }
-          bill.lastPaidDate =
-            bill.paymentHistory.length > 0
-              ? bill.paymentHistory[bill.paymentHistory.length - 1].paidAt
-              : null;
-        } else {
-          bill.lastPaidDate = null;
-        }
-      } else {
-        // Recurring: undo the most recent payment and restore previous cycle
-        bill.isPaid = false;
-        if (bill.paymentHistory && bill.paymentHistory.length > 0) {
-          const lastPayment = bill.paymentHistory.pop();
-          if (lastPayment?.expenseId) {
-            await Expense.deleteOne({ _id: lastPayment.expenseId, userId });
-          }
-          if (typeof lastPayment?.previousDueDay === 'number') {
-            bill.dueDate = lastPayment.previousDueDay;
-          }
-          if (lastPayment?.previousDueDate) {
-            bill.nextDueDate = new Date(lastPayment.previousDueDate);
-          } else {
-            bill.nextDueDate = resolveEffectiveDateForMonth(bill.dueDate, year, month);
-          }
-          bill.lastPaidDate =
-            bill.paymentHistory.length > 0
-              ? bill.paymentHistory[bill.paymentHistory.length - 1].paidAt
-              : null;
-        } else {
-          bill.nextDueDate = resolveEffectiveDateForMonth(bill.dueDate, year, month);
-          bill.lastPaidDate = null;
-        }
+      const hasHistory = Array.isArray(bill.paymentHistory) && bill.paymentHistory.length > 0;
+      if (!bill.isPaid && !bill.lastPaidDate && !hasHistory) {
+        res.status(400).json({ message: 'No recorded payment to undo for this bill.' });
+        return;
       }
 
+      let expenseIdToDelete: unknown = null;
+      let shouldFallbackDeleteLatest = false;
+
+      bill.isPaid = false;
+
+      if (hasHistory && bill.paymentHistory) {
+        const lastPayment = bill.paymentHistory.pop();
+        if (lastPayment?.expenseId) {
+          expenseIdToDelete = lastPayment.expenseId;
+        } else {
+          shouldFallbackDeleteLatest = true;
+        }
+
+        if (bill.frequency !== 'one-time' && typeof lastPayment?.previousDueDay === 'number') {
+          bill.dueDate = lastPayment.previousDueDay;
+        }
+
+        if (lastPayment?.previousDueDate) {
+          bill.nextDueDate = new Date(lastPayment.previousDueDate);
+        } else if (bill.frequency !== 'one-time') {
+          bill.nextDueDate = resolveEffectiveDateForMonth(bill.dueDate, year, month);
+        }
+
+        bill.lastPaidDate =
+          bill.paymentHistory.length > 0
+            ? bill.paymentHistory[bill.paymentHistory.length - 1].paidAt
+            : null;
+      } else {
+        // Legacy paid bill with no paymentHistory entry
+        shouldFallbackDeleteLatest = true;
+        if (bill.frequency !== 'one-time') {
+          bill.nextDueDate = resolveEffectiveDateForMonth(bill.dueDate, year, month);
+        }
+        bill.lastPaidDate = null;
+      }
+
+      // Persist bill state BEFORE deleting the linked Expense to avoid orphaned paymentHistory references
       await bill.save();
+
+      if (expenseIdToDelete) {
+        await Expense.deleteOne({ _id: expenseIdToDelete, userId });
+      } else if (shouldFallbackDeleteLatest) {
+        const latestExpense = await Expense.findOne({ billId: bill._id, userId }).sort({
+          date: -1,
+          createdAt: -1,
+        });
+        if (latestExpense) {
+          await Expense.deleteOne({ _id: latestExpense._id, userId });
+        }
+      }
 
       const effectiveDueDate = resolveEffectiveNextDueDate(bill, now);
       const effectiveDueDay = effectiveDueDate.getUTCDate();

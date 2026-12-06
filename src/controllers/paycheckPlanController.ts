@@ -13,11 +13,14 @@ import {
   fromCents,
   parseAndClampUtcDate,
   resolveEffectiveNextDueDate,
+  resolveFollowingPayDateMs,
   resolveNextPayDateMs,
   roundCurrency,
   sumCurrency,
   toCents,
 } from '../utils/financeUtils';
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 const CADENCE_DIVISORS: Record<PaySchedule, number> = {
   weekly: 4,
@@ -58,16 +61,31 @@ export async function getPaycheckPlanSuggestion(
       Goal.find({ userId }),
     ]);
 
+    const rawPayDateQuery =
+      typeof req.query.payDate === 'string' ? req.query.payDate.trim() : '';
+    const parsedQueryPayDate = rawPayDateQuery ? parseAndClampUtcDate(rawPayDateQuery) : null;
+    if (rawPayDateQuery && !parsedQueryPayDate) {
+      res.status(400).json({ message: 'Invalid payDate query parameter' });
+      return;
+    }
+
     const primaryIncome = incomes.length > 0 ? incomes[0] : null;
     const paycheckAmount = primaryIncome ? roundCurrency(primaryIncome.amount) : 0;
     const paySchedule: PaySchedule = primaryIncome ? primaryIncome.paySchedule : 'biweekly';
-    const nextPayDateMs = primaryIncome
+    const defaultNextPayDateMs = primaryIncome
       ? resolveNextPayDateMs(primaryIncome, todayStartMs)
       : todayStartMs;
-    const payDate = new Date(nextPayDateMs);
+    const payDateMs = parsedQueryPayDate ? parsedQueryPayDate.getTime() : defaultNextPayDateMs;
+    const payDate = new Date(payDateMs);
+    const followingPayDateMs = resolveFollowingPayDateMs(primaryIncome, payDateMs);
+    const coverageEndMs = Math.max(payDateMs, followingPayDateMs - MS_PER_DAY);
+    const coverageEndDate = new Date(coverageEndMs);
+    const followingPayDate = new Date(followingPayDateMs);
     const cadenceDivisor = CADENCE_DIVISORS[paySchedule] ?? 2;
 
-    // 1. Reserved upcoming & overdue bills before next payday
+    // 1. Reserved unpaid bills due within this paycheck's coverage window (through day before following payday)
+    //    Also captures any still-unpaid overdue/pre-payday bills (dueMs <= coverageEndMs), while excluding
+    //    bills already paid and rolled forward into a future cycle (dueMs > coverageEndMs).
     const unpaidBills = allBills.filter((bill) => !bill.isPaid);
     const reservedBills = unpaidBills
       .map((bill) => {
@@ -85,7 +103,7 @@ export async function getPaycheckPlanSuggestion(
           dueMs,
         };
       })
-      .filter((item) => item.isOverdue || item.dueMs <= nextPayDateMs)
+      .filter((item) => item.dueMs <= coverageEndMs)
       .sort((a, b) => a.dueMs - b.dueMs)
       .map((item) => ({
         _id: item._id,
@@ -152,6 +170,9 @@ export async function getPaycheckPlanSuggestion(
         : null,
       paycheckAmount,
       payDate: payDate.toISOString(),
+      coverageStart: payDate.toISOString(),
+      coverageEnd: coverageEndDate.toISOString(),
+      followingPayDate: followingPayDate.toISOString(),
       paySchedule,
       reservedBills,
       reservedBillsTotal,
