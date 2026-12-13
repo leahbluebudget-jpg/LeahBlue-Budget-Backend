@@ -109,6 +109,8 @@ export async function updateGoal(
       return;
     }
 
+    let contributionAmount: number | undefined;
+    let contributionDate: Date | undefined;
     if (hasContribution) {
       const rawContribution = Number(req.body.contribution);
       if (!Number.isFinite(rawContribution)) {
@@ -116,8 +118,27 @@ export async function updateGoal(
         return;
       }
 
-      const contribution = roundCurrency(rawContribution);
-      const nextSavedAmount = roundCurrency(existingGoal.savedAmount + contribution);
+      const rawContributionDate = req.body?.contributionDate;
+      if (
+        rawContributionDate !== undefined &&
+        rawContributionDate !== null &&
+        rawContributionDate !== ''
+      ) {
+        const parsedDate = parseAndClampUtcDate(rawContributionDate);
+        if (!parsedDate) {
+          res.status(400).json({ message: 'Invalid contributionDate value' });
+          return;
+        }
+        contributionDate = parsedDate;
+      } else {
+        const now = new Date();
+        contributionDate = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+        );
+      }
+
+      contributionAmount = roundCurrency(rawContribution);
+      const nextSavedAmount = roundCurrency(existingGoal.savedAmount + contributionAmount);
       if (nextSavedAmount < 0) {
         res.status(400).json({ message: 'Saved amount cannot be negative' });
         return;
@@ -136,10 +157,9 @@ export async function updateGoal(
     if (Object.keys(updates).length > 0) {
       updateQuery.$set = updates;
     }
-    if (hasContribution) {
-      const contribution = roundCurrency(Number(req.body.contribution));
+    if (hasContribution && contributionAmount !== undefined && contributionDate) {
       updateQuery.$push = {
-        contributions: { amount: contribution, date: new Date() },
+        contributions: { amount: contributionAmount, date: contributionDate },
       };
     }
     if (Object.keys(unsetFields).length > 0) {

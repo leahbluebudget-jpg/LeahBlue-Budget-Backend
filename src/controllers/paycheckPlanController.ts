@@ -1,9 +1,14 @@
 import { NextFunction, Request, Response } from 'express';
+import mongoose from 'mongoose';
 import { Bill } from '../models/Bill';
 import { CategoryBudget } from '../models/CategoryBudget';
 import { Goal } from '../models/Goal';
-import { Income, PaySchedule } from '../models/Income';
-import { PaycheckPlan } from '../models/PaycheckPlan';
+import { IIncome, Income, PaySchedule } from '../models/Income';
+import {
+  ICategoryAllocation,
+  IReservedBillSnapshot,
+  PaycheckPlan,
+} from '../models/PaycheckPlan';
 import {
   handleValidationError,
   requireUserId,
@@ -37,6 +42,160 @@ const DEFAULT_CATEGORIES = [
   { name: 'Household Essentials', amount: 50 },
 ];
 
+function getUtcDayBounds(date: Date): { startOfDay: Date; endOfDay: Date } {
+  const y = date.getUTCFullYear();
+  const m = date.getUTCMonth();
+  const d = date.getUTCDate();
+  return {
+    startOfDay: new Date(Date.UTC(y, m, d, 0, 0, 0, 0)),
+    endOfDay: new Date(Date.UTC(y, m, d, 23, 59, 59, 999)),
+  };
+}
+
+/**
+ * Selects the user's primary income source for paycheck planning.
+ * Prefers active recurring incomes over past irregular records.
+ */
+function selectPrimaryIncome(incomes: readonly IIncome[], todayStartMs: number): IIncome | null {
+  if (incomes.length === 0) return null;
+
+  const recurring = incomes.filter((inc) => inc.paySchedule !== 'irregular');
+  if (recurring.length > 0) {
+    return [...recurring].sort(
+      (a, b) => resolveNextPayDateMs(a, todayStartMs) - resolveNextPayDateMs(b, todayStartMs),
+    )[0];
+  }
+
+  const upcomingIrregular = incomes
+    .filter((inc) => resolveNextPayDateMs(inc, todayStartMs) >= todayStartMs)
+    .sort((a, b) => resolveNextPayDateMs(a, todayStartMs) - resolveNextPayDateMs(b, todayStartMs));
+  if (upcomingIrregular.length > 0) {
+    return upcomingIrregular[0];
+  }
+
+  return [...incomes].sort((a, b) => b.nextPayDate.getTime() - a.nextPayDate.getTime())[0];
+}
+
+function parseNonNegativeAmount(
+  value: unknown,
+  fieldLabel: string,
+  res: Response,
+): number | null {
+  if (value === undefined || value === null || value === '') return 0;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) {
+    res.status(400).json({ message: `${fieldLabel} must be a valid non-negative number` });
+    return null;
+  }
+  return roundCurrency(num);
+}
+
+function parseCategoryAllocations(
+  raw: unknown,
+  res: Response,
+): ICategoryAllocation[] | null {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    res.status(400).json({ message: 'categoryAllocations must be an array' });
+    return null;
+  }
+
+  const sanitized: ICategoryAllocation[] = [];
+  for (const item of raw as Array<{ name?: unknown; amount?: unknown }>) {
+    const rawAmount = item?.amount === undefined || item?.amount === '' ? 0 : Number(item.amount);
+    if (!Number.isFinite(rawAmount) || rawAmount < 0) {
+      res.status(400).json({ message: 'Category allocation amounts must be non-negative numbers' });
+      return null;
+    }
+    sanitized.push({
+      name: String(item?.name || '').trim() || 'Category',
+      amount: roundCurrency(rawAmount),
+    });
+  }
+  return sanitized;
+}
+
+function parseReservedBillsSnapshot(
+  raw: unknown,
+  res: Response,
+): IReservedBillSnapshot[] | null {
+  if (!Array.isArray(raw)) {
+    res.status(400).json({ message: 'reservedBills must be an array' });
+    return null;
+  }
+
+  const sanitized: IReservedBillSnapshot[] = [];
+  for (const item of raw as Array<Record<string, unknown>>) {
+    const rawAmount = item?.amount === undefined || item?.amount === '' ? 0 : Number(item.amount);
+    if (!Number.isFinite(rawAmount) || rawAmount < 0) {
+      res.status(400).json({ message: 'Reserved bill amounts must be non-negative numbers' });
+      return null;
+    }
+
+    const entry: IReservedBillSnapshot = {
+      name: String(item?.name || '').trim() || 'Bill',
+      amount: roundCurrency(rawAmount),
+      selected: item?.selected === undefined ? true : Boolean(item.selected),
+    };
+
+    const rawBillId = item?.billId ?? item?._id;
+    if (typeof rawBillId === 'string' && mongoose.Types.ObjectId.isValid(rawBillId)) {
+      entry.billId = new mongoose.Types.ObjectId(rawBillId);
+    } else if (rawBillId instanceof mongoose.Types.ObjectId) {
+      entry.billId = rawBillId;
+    }
+
+    if (typeof item?.category === 'string' && item.category.trim()) {
+      entry.category = item.category.trim();
+    }
+
+    if (item?.dueDate !== undefined && item?.dueDate !== null && item?.dueDate !== '') {
+      const dueDay = Number(item.dueDate);
+      if (Number.isInteger(dueDay) && dueDay >= 1 && dueDay <= 31) {
+        entry.dueDate = dueDay;
+      }
+    }
+
+    if (item?.nextDueDate !== undefined && item?.nextDueDate !== null && item?.nextDueDate !== '') {
+      const parsedNextDue = parseAndClampUtcDate(item.nextDueDate);
+      if (parsedNextDue) {
+        entry.nextDueDate = parsedNextDue;
+      }
+    }
+
+    sanitized.push(entry);
+  }
+
+  return sanitized;
+}
+
+function computeAuthoritativeRemaining(
+  paycheckAmount: number,
+  reservedBillsTotal: number,
+  categoryAllocations: readonly ICategoryAllocation[],
+  savingsAllocation: number,
+  personalSpending: number,
+  res: Response,
+): number | null {
+  const paycheckCents = toCents(paycheckAmount);
+  const billsCents = toCents(reservedBillsTotal);
+  const categoriesCents = categoryAllocations.reduce((sum, c) => sum + toCents(c.amount), 0);
+  const savingsCents = toCents(savingsAllocation);
+  const personalCents = toCents(personalSpending);
+
+  const allocatedCents = billsCents + categoriesCents + savingsCents + personalCents;
+  if (allocatedCents > paycheckCents) {
+    res.status(400).json({
+      message: 'Total allocations exceed your paycheck amount. Please reduce allocations so you are not over-budget.',
+      allocated: fromCents(allocatedCents),
+      paycheckAmount: fromCents(paycheckCents),
+    });
+    return null;
+  }
+
+  return fromCents(paycheckCents - allocatedCents);
+}
+
 /**
  * Calculates smart suggested allocations for the user's active/upcoming paycheck.
  */
@@ -69,7 +228,7 @@ export async function getPaycheckPlanSuggestion(
       return;
     }
 
-    const primaryIncome = incomes.length > 0 ? incomes[0] : null;
+    const primaryIncome = selectPrimaryIncome(incomes, todayStartMs);
     const paycheckAmount = primaryIncome ? roundCurrency(primaryIncome.amount) : 0;
     const paySchedule: PaySchedule = primaryIncome ? primaryIncome.paySchedule : 'biweekly';
     const defaultNextPayDateMs = primaryIncome
@@ -82,6 +241,12 @@ export async function getPaycheckPlanSuggestion(
     const coverageEndDate = new Date(coverageEndMs);
     const followingPayDate = new Date(followingPayDateMs);
     const cadenceDivisor = CADENCE_DIVISORS[paySchedule] ?? 2;
+
+    const { startOfDay, endOfDay } = getUtcDayBounds(payDate);
+    const existingPlan = await PaycheckPlan.findOne({
+      userId,
+      payDate: { $gte: startOfDay, $lte: endOfDay },
+    });
 
     // 1. Reserved unpaid bills due within this paycheck's coverage window (through day before following payday)
     //    Also captures any still-unpaid overdue/pre-payday bills (dueMs <= coverageEndMs), while excluding
@@ -180,6 +345,7 @@ export async function getPaycheckPlanSuggestion(
       savingsAllocation,
       personalSpending,
       remainingUnallocated,
+      existingPlan: existingPlan ?? null,
     });
   } catch (error) {
     next(error);
@@ -203,16 +369,22 @@ export async function createPaycheckPlan(
       payDate,
       paycheckAmount,
       reservedBillsTotal,
+      reservedBills,
       categoryAllocations,
       savingsAllocation,
       personalSpending,
-      remainingUnallocated,
-    } = req.body;
+      notes,
+    } = req.body ?? {};
 
-    if (paycheckAmount === undefined || !Number.isFinite(Number(paycheckAmount)) || Number(paycheckAmount) <= 0) {
+    if (
+      paycheckAmount === undefined ||
+      !Number.isFinite(Number(paycheckAmount)) ||
+      Number(paycheckAmount) <= 0
+    ) {
       res.status(400).json({ message: 'Paycheck amount must be greater than $0' });
       return;
     }
+    const normalizedPaycheckAmount = roundCurrency(Number(paycheckAmount));
 
     let validatedIncomeId: string | undefined;
     if (incomeId !== undefined && incomeId !== null && incomeId !== '') {
@@ -236,27 +408,51 @@ export async function createPaycheckPlan(
       );
     }
 
-    const sanitizedCategories = Array.isArray(categoryAllocations)
-      ? categoryAllocations.map((item: { name?: unknown; amount?: unknown }) => ({
-          name: String(item.name || '').trim() || 'Category',
-          amount: Math.max(0, roundCurrency(Number(item.amount) || 0)),
-        }))
-      : [];
+    let sanitizedReservedBills: IReservedBillSnapshot[] | undefined;
+    if (reservedBills !== undefined) {
+      const parsedBills = parseReservedBillsSnapshot(reservedBills, res);
+      if (!parsedBills) return;
+      sanitizedReservedBills = parsedBills;
+    }
 
-    const startOfDay = new Date(
-      Date.UTC(targetPayDate.getUTCFullYear(), targetPayDate.getUTCMonth(), targetPayDate.getUTCDate()),
+    let normalizedReservedBillsTotal: number | null;
+    if (reservedBillsTotal !== undefined && reservedBillsTotal !== null && reservedBillsTotal !== '') {
+      normalizedReservedBillsTotal = parseNonNegativeAmount(
+        reservedBillsTotal,
+        'Reserved bills total',
+        res,
+      );
+      if (normalizedReservedBillsTotal === null) return;
+    } else if (sanitizedReservedBills) {
+      normalizedReservedBillsTotal = sumCurrency(
+        sanitizedReservedBills.filter((b) => b.selected).map((b) => b.amount),
+      );
+    } else {
+      normalizedReservedBillsTotal = 0;
+    }
+
+    const sanitizedCategories = parseCategoryAllocations(categoryAllocations, res);
+    if (!sanitizedCategories) return;
+
+    const normalizedSavings = parseNonNegativeAmount(savingsAllocation, 'Savings allocation', res);
+    if (normalizedSavings === null) return;
+
+    const normalizedPersonal = parseNonNegativeAmount(personalSpending, 'Personal spending', res);
+    if (normalizedPersonal === null) return;
+
+    const computedRemaining = computeAuthoritativeRemaining(
+      normalizedPaycheckAmount,
+      normalizedReservedBillsTotal,
+      sanitizedCategories,
+      normalizedSavings,
+      normalizedPersonal,
+      res,
     );
-    const endOfDay = new Date(
-      Date.UTC(
-        targetPayDate.getUTCFullYear(),
-        targetPayDate.getUTCMonth(),
-        targetPayDate.getUTCDate(),
-        23,
-        59,
-        59,
-        999,
-      ),
-    );
+    if (computedRemaining === null) return;
+
+    const normalizedNotes = typeof notes === 'string' ? notes.trim() : '';
+
+    const { startOfDay, endOfDay } = getUtcDayBounds(targetPayDate);
 
     // If a plan already exists for this user and this calendar day, update it to prevent duplicates
     const existingPlan = await PaycheckPlan.findOne({
@@ -269,12 +465,18 @@ export async function createPaycheckPlan(
         existingPlan.incomeId = validatedIncomeId as unknown as typeof existingPlan.incomeId;
       }
       existingPlan.payDate = targetPayDate;
-      existingPlan.paycheckAmount = roundCurrency(Number(paycheckAmount));
-      existingPlan.reservedBillsTotal = Math.max(0, roundCurrency(Number(reservedBillsTotal) || 0));
+      existingPlan.paycheckAmount = normalizedPaycheckAmount;
+      existingPlan.reservedBillsTotal = normalizedReservedBillsTotal;
+      if (sanitizedReservedBills !== undefined) {
+        existingPlan.reservedBills = sanitizedReservedBills;
+      }
       existingPlan.categoryAllocations = sanitizedCategories;
-      existingPlan.savingsAllocation = Math.max(0, roundCurrency(Number(savingsAllocation) || 0));
-      existingPlan.personalSpending = Math.max(0, roundCurrency(Number(personalSpending) || 0));
-      existingPlan.remainingUnallocated = roundCurrency(Number(remainingUnallocated) || 0);
+      existingPlan.savingsAllocation = normalizedSavings;
+      existingPlan.personalSpending = normalizedPersonal;
+      existingPlan.remainingUnallocated = computedRemaining;
+      if (notes !== undefined) {
+        existingPlan.notes = normalizedNotes;
+      }
 
       await existingPlan.save();
       res.status(200).json(existingPlan);
@@ -285,15 +487,180 @@ export async function createPaycheckPlan(
       userId,
       incomeId: validatedIncomeId,
       payDate: targetPayDate,
-      paycheckAmount: roundCurrency(Number(paycheckAmount)),
-      reservedBillsTotal: Math.max(0, roundCurrency(Number(reservedBillsTotal) || 0)),
+      paycheckAmount: normalizedPaycheckAmount,
+      reservedBillsTotal: normalizedReservedBillsTotal,
+      ...(sanitizedReservedBills !== undefined ? { reservedBills: sanitizedReservedBills } : {}),
       categoryAllocations: sanitizedCategories,
-      savingsAllocation: Math.max(0, roundCurrency(Number(savingsAllocation) || 0)),
-      personalSpending: Math.max(0, roundCurrency(Number(personalSpending) || 0)),
-      remainingUnallocated: roundCurrency(Number(remainingUnallocated) || 0),
+      savingsAllocation: normalizedSavings,
+      personalSpending: normalizedPersonal,
+      remainingUnallocated: computedRemaining,
+      notes: normalizedNotes,
     });
 
     res.status(201).json(plan);
+  } catch (error) {
+    if (handleValidationError(error, res)) return;
+    next(error);
+  }
+}
+
+/**
+ * Retrieves a single saved paycheck plan owned by the authenticated user.
+ */
+export async function getPaycheckPlanById(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+
+    const id = requireValidId(req.params.id, res);
+    if (!id) return;
+
+    const plan = await PaycheckPlan.findOne({ _id: id, userId });
+    if (!plan) {
+      res.status(404).json({ message: 'Paycheck plan not found' });
+      return;
+    }
+
+    res.status(200).json(plan);
+  } catch (error) {
+    if (handleValidationError(error, res)) return;
+    next(error);
+  }
+}
+
+/**
+ * Updates an existing saved paycheck plan owned by the authenticated user.
+ */
+export async function updatePaycheckPlan(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+
+    const id = requireValidId(req.params.id, res);
+    if (!id) return;
+
+    const plan = await PaycheckPlan.findOne({ _id: id, userId });
+    if (!plan) {
+      res.status(404).json({ message: 'Paycheck plan not found' });
+      return;
+    }
+
+    const {
+      incomeId,
+      payDate,
+      paycheckAmount,
+      reservedBillsTotal,
+      reservedBills,
+      categoryAllocations,
+      savingsAllocation,
+      personalSpending,
+      notes,
+    } = req.body ?? {};
+
+    let nextPaycheckAmount = roundCurrency(plan.paycheckAmount);
+    if (paycheckAmount !== undefined) {
+      if (!Number.isFinite(Number(paycheckAmount)) || Number(paycheckAmount) <= 0) {
+        res.status(400).json({ message: 'Paycheck amount must be greater than $0' });
+        return;
+      }
+      nextPaycheckAmount = roundCurrency(Number(paycheckAmount));
+    }
+
+    if (incomeId !== undefined) {
+      if (incomeId === null || incomeId === '') {
+        plan.incomeId = undefined;
+      } else {
+        const validId = requireValidId(String(incomeId), res);
+        if (!validId) return;
+        plan.incomeId = validId as unknown as typeof plan.incomeId;
+      }
+    }
+
+    if (payDate !== undefined) {
+      const parsedDate = parseAndClampUtcDate(payDate);
+      if (!parsedDate) {
+        res.status(400).json({ message: 'Invalid payDate value' });
+        return;
+      }
+      plan.payDate = parsedDate;
+    }
+
+    let nextReservedBills = plan.reservedBills;
+    if (reservedBills !== undefined) {
+      const parsedBills = parseReservedBillsSnapshot(reservedBills, res);
+      if (!parsedBills) return;
+      nextReservedBills = parsedBills;
+    }
+
+    let nextReservedBillsTotal = roundCurrency(plan.reservedBillsTotal);
+    if (reservedBillsTotal !== undefined && reservedBillsTotal !== null && reservedBillsTotal !== '') {
+      const parsedBillsTotal = parseNonNegativeAmount(
+        reservedBillsTotal,
+        'Reserved bills total',
+        res,
+      );
+      if (parsedBillsTotal === null) return;
+      nextReservedBillsTotal = parsedBillsTotal;
+    } else if (reservedBills !== undefined && nextReservedBills) {
+      nextReservedBillsTotal = sumCurrency(
+        nextReservedBills.filter((b) => b.selected).map((b) => b.amount),
+      );
+    }
+
+    let nextCategories: ICategoryAllocation[] = plan.categoryAllocations;
+    if (categoryAllocations !== undefined) {
+      const parsedCategories = parseCategoryAllocations(categoryAllocations, res);
+      if (!parsedCategories) return;
+      nextCategories = parsedCategories;
+    }
+
+    let nextSavings = roundCurrency(plan.savingsAllocation);
+    if (savingsAllocation !== undefined) {
+      const parsedSavings = parseNonNegativeAmount(savingsAllocation, 'Savings allocation', res);
+      if (parsedSavings === null) return;
+      nextSavings = parsedSavings;
+    }
+
+    let nextPersonal = roundCurrency(plan.personalSpending);
+    if (personalSpending !== undefined) {
+      const parsedPersonal = parseNonNegativeAmount(personalSpending, 'Personal spending', res);
+      if (parsedPersonal === null) return;
+      nextPersonal = parsedPersonal;
+    }
+
+    const computedRemaining = computeAuthoritativeRemaining(
+      nextPaycheckAmount,
+      nextReservedBillsTotal,
+      nextCategories,
+      nextSavings,
+      nextPersonal,
+      res,
+    );
+    if (computedRemaining === null) return;
+
+    plan.paycheckAmount = nextPaycheckAmount;
+    plan.reservedBillsTotal = nextReservedBillsTotal;
+    if (reservedBills !== undefined) {
+      plan.reservedBills = nextReservedBills;
+    }
+    plan.categoryAllocations = nextCategories;
+    plan.savingsAllocation = nextSavings;
+    plan.personalSpending = nextPersonal;
+    plan.remainingUnallocated = computedRemaining;
+    if (notes !== undefined) {
+      plan.notes = typeof notes === 'string' ? notes.trim() : '';
+    }
+
+    await plan.save();
+    res.status(200).json(plan);
   } catch (error) {
     if (handleValidationError(error, res)) return;
     next(error);

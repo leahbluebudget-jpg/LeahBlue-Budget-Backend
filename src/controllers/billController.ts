@@ -11,6 +11,7 @@ import {
   advanceBillDueDate,
   buildClampedUtcDate,
   isBillPaidForCurrentCycle,
+  parseAndClampUtcDate,
   resolveEffectiveDateForMonth,
   resolveEffectiveNextDueDate,
   roundCurrency,
@@ -252,26 +253,61 @@ export async function markBillAsPaid(
     const todayStartMs = Date.UTC(year, month, now.getUTCDate());
 
     if (isMarkingPaid) {
+      if (bill.frequency === 'one-time' && bill.isPaid) {
+        res.status(409).json({
+          message: 'This one-time bill has already been marked as paid.',
+          code: 'ALREADY_PAID',
+        });
+        return;
+      }
+
       const previousDueDate = resolveEffectiveNextDueDate(bill, now);
       const previousDueDay = bill.dueDate;
+      const alreadyPaidForCycle = isBillPaidForCurrentCycle(bill, previousDueDate, now);
 
-      // 1. Create linked Expense
+      if (
+        bill.frequency !== 'one-time' &&
+        alreadyPaidForCycle &&
+        req.body?.confirmEarlyPayment !== true
+      ) {
+        res.status(409).json({
+          message: 'This bill has already been paid for the current billing cycle.',
+          code: 'ALREADY_PAID_FOR_CYCLE',
+          nextDueDate: previousDueDate.toISOString(),
+        });
+        return;
+      }
+
+      const rawPaidDate = req.body?.paidDate;
+      let paymentDate: Date;
+      if (rawPaidDate !== undefined && rawPaidDate !== null && rawPaidDate !== '') {
+        const parsedPaidDate = parseAndClampUtcDate(rawPaidDate);
+        if (!parsedPaidDate) {
+          res.status(400).json({ message: 'Invalid paidDate value' });
+          return;
+        }
+        paymentDate = parsedPaidDate;
+      } else {
+        paymentDate = new Date(todayStartMs);
+      }
+
+      // 1. Create linked Expense using canonical UTC-midnight paymentDate
       const expense = await Expense.create({
         userId,
         billId: bill._id,
         amount: bill.amount,
         category: bill.category || 'Bills',
         description: bill.name,
-        date: now,
+        date: paymentDate,
       });
 
-      // 2. Record payment history (with Undo snapshot) and lastPaidDate
-      bill.lastPaidDate = now;
+      // 2. Record payment history (with Undo snapshot) and lastPaidDate using the same paymentDate
+      bill.lastPaidDate = paymentDate;
       if (!bill.paymentHistory) {
         bill.paymentHistory = [];
       }
       bill.paymentHistory.push({
-        paidAt: now,
+        paidAt: paymentDate,
         amount: bill.amount,
         expenseId: expense._id,
         previousDueDate,

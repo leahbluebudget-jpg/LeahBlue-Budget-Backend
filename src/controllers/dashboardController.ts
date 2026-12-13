@@ -10,7 +10,7 @@ import {
   fromCents,
   getUtcWeekBounds,
   resolveEffectiveNextDueDate,
-  resolveNextPayDateMs,
+  resolveNextUpcomingPayDateMs,
   roundCurrency,
   sumCurrency,
   toCents,
@@ -99,7 +99,9 @@ function countPaychecksInRange(
       const firstMs = buildClampedUtcDateMs(y, m, firstDay);
       const secondMs = buildClampedUtcDateMs(y, m, secondDay);
       if (firstMs >= rangeStartMs && firstMs <= rangeEndMs) count += 1;
-      if (secondMs >= rangeStartMs && secondMs <= rangeEndMs) count += 1;
+      if (secondDay !== firstDay && secondMs >= rangeStartMs && secondMs <= rangeEndMs) {
+        count += 1;
+      }
     }
   }
 
@@ -174,10 +176,12 @@ function computeUpcomingBills(
   now: Date,
   todayStartMs: number,
 ) {
+  const upcomingPayDates = incomes
+    .map((inc) => resolveNextUpcomingPayDateMs(inc, todayStartMs))
+    .filter((ms): ms is number => ms !== null);
+
   const earliestNextPayDateMs =
-    incomes.length > 0
-      ? Math.min(...incomes.map((inc) => resolveNextPayDateMs(inc, todayStartMs)))
-      : null;
+    upcomingPayDates.length > 0 ? Math.min(...upcomingPayDates) : null;
 
   const resolvedUnpaid = unpaidBills.map((bill) => {
     const { dueMs, isOverdue } = resolveNextBillDueDateMs(bill, now, todayStartMs);
@@ -210,8 +214,16 @@ function sumPaidBillsForMonth(
     if (excludeBillIds && excludeBillIds.has(bill._id.toString())) {
       return sumCents;
     }
-    const updatedMs = bill.updatedAt.getTime();
-    return updatedMs >= monthStartMs && updatedMs <= monthEndMs
+    if (
+      Array.isArray(bill.paymentHistory) &&
+      bill.paymentHistory.some((entry) => Boolean(entry.expenseId))
+    ) {
+      return sumCents;
+    }
+    if (!bill.lastPaidDate) return sumCents;
+    const paidMs = new Date(bill.lastPaidDate).getTime();
+    if (Number.isNaN(paidMs)) return sumCents;
+    return paidMs >= monthStartMs && paidMs <= monthEndMs
       ? sumCents + toCents(bill.amount)
       : sumCents;
   }, 0);
@@ -221,8 +233,11 @@ function sumPaidBillsForMonth(
 
 /**
  * Calculates savings contributions/allocations for the current month.
- * Uses `monthlyContribution` if set, or sums contributions made within the month.
- * Never subtracts cumulative all-time saved balances from a single month's budget.
+ * - Clamps net monthly contributions at >= 0 so prior-month withdrawals never
+ *   produce negative "Savings this month" or inflate Safe-to-Spend.
+ * - Stops reserving `monthlyContribution` for goals already >= 100% funded.
+ * - Uses `Math.max(plannedMonthly, actualMonthContributions)` when both exist.
+ * - Never subtracts cumulative all-time saved balances from a single month's budget.
  */
 function calculateCurrentMonthSavings(
   goals: readonly IGoal[],
@@ -230,22 +245,26 @@ function calculateCurrentMonthSavings(
   monthEndMs: number,
 ): number {
   const savingsCents = goals.reduce((sumCents, goal) => {
-    if (typeof goal.monthlyContribution === 'number' && goal.monthlyContribution > 0) {
-      return sumCents + toCents(goal.monthlyContribution);
-    }
+    const rawMonthContributionsCents =
+      Array.isArray(goal.contributions) && goal.contributions.length > 0
+        ? goal.contributions.reduce((cSum: number, c: IGoalContribution) => {
+            const cTime = new Date(c.date).getTime();
+            return cTime >= monthStartMs && cTime <= monthEndMs ? cSum + toCents(c.amount) : cSum;
+          }, 0)
+        : 0;
+    const monthContributionsCents = Math.max(0, rawMonthContributionsCents);
 
-    if (Array.isArray(goal.contributions) && goal.contributions.length > 0) {
-      const monthContributions = goal.contributions.reduce(
-        (cSum: number, c: IGoalContribution) => {
-          const cTime = new Date(c.date).getTime();
-          return cTime >= monthStartMs && cTime <= monthEndMs ? cSum + toCents(c.amount) : cSum;
-        },
-        0,
-      );
-      return sumCents + monthContributions;
-    }
+    const isGoalComplete =
+      toCents(goal.targetAmount) > 0 && toCents(goal.savedAmount) >= toCents(goal.targetAmount);
 
-    return sumCents;
+    const plannedMonthlyCents =
+      !isGoalComplete &&
+      typeof goal.monthlyContribution === 'number' &&
+      goal.monthlyContribution > 0
+        ? toCents(goal.monthlyContribution)
+        : 0;
+
+    return sumCents + Math.max(plannedMonthlyCents, monthContributionsCents);
   }, 0);
 
   return fromCents(savingsCents);
@@ -287,7 +306,7 @@ export async function getDashboardSummary(
     const monthStart = new Date(Date.UTC(year, month, 1, 0, 0, 0, 0));
     const monthEnd = new Date(Date.UTC(year, month + 1, 0, 23, 59, 59, 999));
 
-    const [incomes, expenses, allBills, goals] = await Promise.all([
+    const [incomes, expenses, allBills, goals, linkedExpenseBillIds] = await Promise.all([
       Income.find({ userId }),
       Expense.find({
         userId,
@@ -295,13 +314,14 @@ export async function getDashboardSummary(
       }),
       Bill.find({ userId }).sort({ dueDate: 1, name: 1 }),
       Goal.find({ userId }),
+      Expense.distinct('billId', { userId, billId: { $ne: null } }),
     ]);
 
     const unpaidBills = allBills.filter((bill) => !bill.isPaid);
 
-    // Track bills that already generated an Expense in the current month to prevent double-counting
-    const billIdsWithExpenseInCurrentMonth = new Set(
-      expenses.filter((e) => e.billId).map((e) => e.billId!.toString()),
+    // Track bills that already have a linked Expense in ANY month to prevent cross-month double-counting
+    const allLinkedBillIds = new Set(
+      linkedExpenseBillIds.filter(Boolean).map((id: unknown) => String(id)),
     );
 
     // Unlinked paid bills (e.g. legacy records without a linked Expense)
@@ -309,7 +329,7 @@ export async function getDashboardSummary(
       allBills,
       monthStart.getTime(),
       monthEnd.getTime(),
-      billIdsWithExpenseInCurrentMonth,
+      allLinkedBillIds,
     );
 
     // Total paid bills for reporting (linked bill expenses + unlinked paid bills)
@@ -426,7 +446,7 @@ export async function getWeeklyCheckIn(
     const queryStart = new Date(Math.min(monthStart.getTime(), weekStartMs));
     const queryEnd = new Date(Math.max(monthEnd.getTime(), weekEndMs));
 
-    const [incomes, expenses, allBills, goals] = await Promise.all([
+    const [incomes, expenses, allBills, goals, linkedExpenseBillIds] = await Promise.all([
       Income.find({ userId }),
       Expense.find({
         userId,
@@ -434,6 +454,7 @@ export async function getWeeklyCheckIn(
       }),
       Bill.find({ userId }).sort({ dueDate: 1, name: 1 }),
       Goal.find({ userId }),
+      Expense.distinct('billId', { userId, billId: { $ne: null } }),
     ]);
 
     const unpaidBills = allBills.filter((bill) => !bill.isPaid);
@@ -459,13 +480,11 @@ export async function getWeeklyCheckIn(
     }, 0);
     const spendingThisWeek = fromCents(spendingThisWeekCents);
 
-    const projectedMonthlyIncome = calculateEstimatedMonthlyIncome(incomes);
     const incomeReceivedThisMonth = calculateReceivedMonthlyIncome(
       incomes,
       monthStart.getTime(),
       todayEndMs,
     );
-    const currentMonthIncome = projectedMonthlyIncome;
     const monthStartMs = monthStart.getTime();
     const monthEndMs = monthEnd.getTime();
     const currentMonthExpensesCents = expenses.reduce((sumCents, expense) => {
@@ -482,21 +501,14 @@ export async function getWeeklyCheckIn(
       todayStartMs,
     );
 
-    const billIdsWithExpenseInMonth = new Set(
-      expenses
-        .filter(
-          (e) =>
-            e.billId &&
-            e.date.getTime() >= monthStartMs &&
-            e.date.getTime() <= monthEndMs,
-        )
-        .map((e) => e.billId!.toString()),
+    const allLinkedBillIds = new Set(
+      linkedExpenseBillIds.filter(Boolean).map((id: unknown) => String(id)),
     );
     const unlinkedPaidBillsThisMonth = sumPaidBillsForMonth(
       allBills,
       monthStartMs,
       monthEndMs,
-      billIdsWithExpenseInMonth,
+      allLinkedBillIds,
     );
     const linkedBillExpensesCents = expenses.reduce((sumCents, expense) => {
       const ts = expense.date.getTime();
@@ -531,6 +543,7 @@ export async function getWeeklyCheckIn(
       billsDueNext7DaysTotal: sumCurrency(billsDueNext7Days.map((b) => b.amount)),
       spendingThisWeek,
       currentMonthPaidBills,
+      availableUntilPayday: remainingBudget,
       remainingBudget,
       savingsProgress: {
         totalSaved,

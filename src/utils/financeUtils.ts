@@ -405,3 +405,35 @@ export function resolveFollowingPayDateMs(
   return buildClampedUtcDateMs(y, m + 1, anchorDay);
 }
 
+/**
+ * Resolves the strictly upcoming paycheck UTC date (> todayStartMs) for Dashboard
+ * cash-flow lookahead.
+ * - Ignores past or same-day `irregular` incomes (returns null) so historical
+ *   entries never drag "Next paycheck" into the past.
+ * - For recurring schedules, if today IS payday (already counted in
+ *   `incomeReceivedThisMonth`), advances to the strictly following payday so bills
+ *   due during the new pay period remain reserved.
+ */
+export function resolveNextUpcomingPayDateMs(
+  income: IncomeScheduleLike,
+  todayStartMs: number,
+): number | null {
+  const anchor = income.nextPayDate;
+  const anchorMs = Date.UTC(
+    anchor.getUTCFullYear(),
+    anchor.getUTCMonth(),
+    anchor.getUTCDate(),
+  );
+
+  if (income.paySchedule === 'irregular') {
+    return anchorMs > todayStartMs ? anchorMs : null;
+  }
+
+  const nextMs = resolveNextPayDateMs(income, todayStartMs);
+  if (nextMs <= todayStartMs) {
+    return resolveFollowingPayDateMs(income, nextMs);
+  }
+
+  return nextMs;
+}
+

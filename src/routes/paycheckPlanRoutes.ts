@@ -2,8 +2,10 @@ import { Router } from 'express';
 import {
   createPaycheckPlan,
   deletePaycheckPlan,
+  getPaycheckPlanById,
   getPaycheckPlans,
   getPaycheckPlanSuggestion,
+  updatePaycheckPlan,
 } from '../controllers/paycheckPlanController';
 import { authMiddleware } from '../middleware/authMiddleware';
 
@@ -13,6 +15,11 @@ router.use(authMiddleware);
 
 router.get('/suggest', getPaycheckPlanSuggestion);
 router.route('/').get(getPaycheckPlans).post(createPaycheckPlan);
-router.delete('/:id', deletePaycheckPlan);
+router
+  .route('/:id')
+  .get(getPaycheckPlanById)
+  .put(updatePaycheckPlan)
+  .patch(updatePaycheckPlan)
+  .delete(deletePaycheckPlan);
 
 export default router;

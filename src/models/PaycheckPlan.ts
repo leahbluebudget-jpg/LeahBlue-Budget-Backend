@@ -5,16 +5,28 @@ export interface ICategoryAllocation {
   amount: number;
 }
 
+export interface IReservedBillSnapshot {
+  billId?: Types.ObjectId;
+  name: string;
+  amount: number;
+  category?: string;
+  dueDate?: number;
+  nextDueDate?: Date;
+  selected: boolean;
+}
+
 export interface IPaycheckPlan extends Document {
   userId: Types.ObjectId;
   incomeId?: Types.ObjectId;
   payDate: Date;
   paycheckAmount: number;
   reservedBillsTotal: number;
+  reservedBills?: IReservedBillSnapshot[];
   categoryAllocations: ICategoryAllocation[];
   savingsAllocation: number;
   personalSpending: number;
   remainingUnallocated: number;
+  notes?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -46,6 +58,41 @@ const paycheckPlanSchema = new Schema<IPaycheckPlan>(
       default: 0,
       min: 0,
     },
+    reservedBills: [
+      {
+        billId: {
+          type: Schema.Types.ObjectId,
+          ref: 'Bill',
+        },
+        name: {
+          type: String,
+          required: true,
+          trim: true,
+        },
+        amount: {
+          type: Number,
+          required: true,
+          default: 0,
+          min: 0,
+        },
+        category: {
+          type: String,
+          trim: true,
+        },
+        dueDate: {
+          type: Number,
+          min: 1,
+          max: 31,
+        },
+        nextDueDate: {
+          type: Date,
+        },
+        selected: {
+          type: Boolean,
+          default: true,
+        },
+      },
+    ],
     categoryAllocations: [
       {
         name: {
@@ -77,6 +124,11 @@ const paycheckPlanSchema = new Schema<IPaycheckPlan>(
       type: Number,
       required: true,
       default: 0,
+    },
+    notes: {
+      type: String,
+      trim: true,
+      default: '',
     },
   },
   {
