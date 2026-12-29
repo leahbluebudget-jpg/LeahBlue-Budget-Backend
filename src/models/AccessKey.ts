@@ -4,6 +4,8 @@ export interface IAccessKey extends Document {
   token: string;
   email: string;
   customerName?: string;
+  orderId?: string | null;
+  productName?: string | null;
   isUsed: boolean;
   usedAt?: Date | null;
   expiresAt?: Date | null;
@@ -32,6 +34,16 @@ const accessKeySchema = new Schema<IAccessKey>(
       type: String,
       trim: true,
     },
+    orderId: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    productName: {
+      type: String,
+      trim: true,
+      default: null,
+    },
     isUsed: {
       type: Boolean,
       default: false,
@@ -53,6 +65,12 @@ const accessKeySchema = new Schema<IAccessKey>(
   {
     timestamps: true,
   },
+);
+
+// Unique across all non-null string orderIds while allowing unlimited null/absent orderIds
+accessKeySchema.index(
+  { orderId: 1 },
+  { unique: true, partialFilterExpression: { orderId: { $type: 'string' } } },
 );
 
 export const AccessKey: Model<IAccessKey> = mongoose.model<IAccessKey>(

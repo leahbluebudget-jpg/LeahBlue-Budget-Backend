@@ -10,6 +10,7 @@ import {
   buildClampedUtcDate,
   parseAndClampUtcDate,
   resolveEffectiveDateForMonth,
+  resolveNextUpcomingPayDateMs,
   roundCurrency,
 } from '../utils/financeUtils';
 
@@ -106,6 +107,7 @@ export async function getIncomes(
     const now = new Date();
     const year = now.getUTCFullYear();
     const month = now.getUTCMonth();
+    const todayStartMs = Date.UTC(year, month, now.getUTCDate());
 
     const incomes = await Income.find({ userId }).sort({ nextPayDate: 1 });
     const payload = incomes.map((income) => {
@@ -114,9 +116,11 @@ export async function getIncomes(
         year,
         month,
       );
+      const upcomingMs = resolveNextUpcomingPayDateMs(income, todayStartMs);
       return {
         ...income.toObject(),
         effectivePayDate: effectivePayDate.toISOString(),
+        upcomingPayDate: upcomingMs !== null ? new Date(upcomingMs).toISOString() : null,
       };
     });
 

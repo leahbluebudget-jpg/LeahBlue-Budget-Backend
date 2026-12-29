@@ -70,6 +70,19 @@ export function getEmailFrom(): string {
   return 'MoneyFlow 360 <noreply@moneyflow360.com>';
 }
 
+/**
+ * Returns the optional comma-separated list of allowed Stan Store product names/IDs
+ * (lowercased). Empty array means all products routed to the webhook are accepted.
+ */
+export function getStanAllowedProducts(): string[] {
+  const raw = process.env.STAN_ALLOWED_PRODUCTS;
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 export const env = {
   port: Number(process.env.PORT) || 5000,
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -82,5 +95,6 @@ export const env = {
   resendApiKey: process.env.RESEND_API_KEY || '',
   emailFrom: getEmailFrom(),
   resendFromEmail: getEmailFrom(),
+  stanAllowedProducts: getStanAllowedProducts(),
 };
 

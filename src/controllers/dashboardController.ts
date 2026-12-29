@@ -36,39 +36,54 @@ function countPaychecksInRange(
 ): number {
   const anchor = income.nextPayDate;
   const anchorDay = anchor.getUTCDate();
+  const anchorMs = Date.UTC(
+    anchor.getUTCFullYear(),
+    anchor.getUTCMonth(),
+    anchor.getUTCDate(),
+  );
+
+  // Clamp lower bound so newly created incomes never back-project paydays before creation/anchor
+  let effectiveRangeStartMs = rangeStartMs;
+  if (income.createdAt) {
+    const createdDate = new Date(income.createdAt);
+    if (!Number.isNaN(createdDate.getTime())) {
+      const createdStartMs = Date.UTC(
+        createdDate.getUTCFullYear(),
+        createdDate.getUTCMonth(),
+        createdDate.getUTCDate(),
+      );
+      const incomeLowerBoundMs = Math.min(createdStartMs, anchorMs);
+      effectiveRangeStartMs = Math.max(rangeStartMs, incomeLowerBoundMs);
+    }
+  }
+
+  if (effectiveRangeStartMs > rangeEndMs) {
+    return 0;
+  }
 
   if (income.paySchedule === 'irregular') {
-    const anchorMs = Date.UTC(
-      anchor.getUTCFullYear(),
-      anchor.getUTCMonth(),
-      anchor.getUTCDate(),
-    );
-    return anchorMs >= rangeStartMs && anchorMs <= rangeEndMs ? 1 : 0;
+    return anchorMs >= effectiveRangeStartMs && anchorMs <= rangeEndMs ? 1 : 0;
   }
 
   if (income.paySchedule === 'weekly' || income.paySchedule === 'biweekly') {
     const stepMs = (income.paySchedule === 'weekly' ? 7 : 14) * MS_PER_DAY;
-    let cursorMs = Date.UTC(
-      anchor.getUTCFullYear(),
-      anchor.getUTCMonth(),
-      anchor.getUTCDate(),
-    );
+    let cursorMs = anchorMs;
 
-    if (cursorMs < rangeStartMs) {
-      cursorMs += Math.ceil((rangeStartMs - cursorMs) / stepMs) * stepMs;
-    } else if (cursorMs > rangeStartMs) {
-      cursorMs -= Math.floor((cursorMs - rangeStartMs) / stepMs) * stepMs;
+    if (cursorMs < effectiveRangeStartMs) {
+      cursorMs += Math.ceil((effectiveRangeStartMs - cursorMs) / stepMs) * stepMs;
+    } else if (cursorMs > effectiveRangeStartMs) {
+      cursorMs -= Math.floor((cursorMs - effectiveRangeStartMs) / stepMs) * stepMs;
     }
 
     let count = 0;
     while (cursorMs <= rangeEndMs) {
-      if (cursorMs >= rangeStartMs) count += 1;
+      if (cursorMs >= effectiveRangeStartMs) count += 1;
       cursorMs += stepMs;
     }
     return count;
   }
 
-  const startDate = new Date(rangeStartMs);
+  const startDate = new Date(effectiveRangeStartMs);
   const endDate = new Date(rangeEndMs);
   const startMonthIndex = startDate.getUTCFullYear() * 12 + startDate.getUTCMonth();
   const endMonthIndex = endDate.getUTCFullYear() * 12 + endDate.getUTCMonth();
@@ -80,7 +95,7 @@ function countPaychecksInRange(
 
     if (income.paySchedule === 'monthly') {
       const payMs = buildClampedUtcDateMs(y, m, anchorDay);
-      if (payMs >= rangeStartMs && payMs <= rangeEndMs) count += 1;
+      if (payMs >= effectiveRangeStartMs && payMs <= rangeEndMs) count += 1;
     } else {
       const d1 =
         typeof income.firstPayDay === 'number'
@@ -98,8 +113,12 @@ function countPaychecksInRange(
       const secondDay = Math.max(d1, d2);
       const firstMs = buildClampedUtcDateMs(y, m, firstDay);
       const secondMs = buildClampedUtcDateMs(y, m, secondDay);
-      if (firstMs >= rangeStartMs && firstMs <= rangeEndMs) count += 1;
-      if (secondDay !== firstDay && secondMs >= rangeStartMs && secondMs <= rangeEndMs) {
+      if (firstMs >= effectiveRangeStartMs && firstMs <= rangeEndMs) count += 1;
+      if (
+        secondDay !== firstDay &&
+        secondMs >= effectiveRangeStartMs &&
+        secondMs <= rangeEndMs
+      ) {
         count += 1;
       }
     }
@@ -141,9 +160,29 @@ function serializeUpcomingBill(bill: IBill, dueMs: number, isOverdue: boolean) {
 /**
  * Estimates monthly income using the same cadence multipliers as the Budget Planner:
  * weekly * 52/12, biweekly * 26/12, twice-monthly * 2, monthly * 1.
+ * Irregular/one-off incomes are only included when their `nextPayDate` falls inside
+ * the current UTC month (`[monthStartMs, monthEndMs]`) so prior-month bonuses do not
+ * inflate future monthly projections.
  */
-function calculateEstimatedMonthlyIncome(incomes: IIncome[]): number {
+function calculateEstimatedMonthlyIncome(
+  incomes: IIncome[],
+  monthStartMs: number,
+  monthEndMs: number,
+): number {
   const totalCents = incomes.reduce((sumCents, income) => {
+    if (income.paySchedule === 'irregular') {
+      const anchor = income.nextPayDate;
+      const anchorMs = Date.UTC(
+        anchor.getUTCFullYear(),
+        anchor.getUTCMonth(),
+        anchor.getUTCDate(),
+      );
+      if (anchorMs < monthStartMs || anchorMs > monthEndMs) {
+        return sumCents;
+      }
+      return sumCents + toCents(income.amount);
+    }
+
     const multiplier = MONTHLY_INCOME_MULTIPLIERS[income.paySchedule] ?? 1;
     return sumCents + Math.round(toCents(income.amount) * multiplier);
   }, 0);
@@ -341,7 +380,11 @@ export async function getDashboardSummary(
     );
 
     const todayEndMs = Date.UTC(year, month, now.getUTCDate(), 23, 59, 59, 999);
-    const projectedMonthlyIncome = calculateEstimatedMonthlyIncome(incomes);
+    const projectedMonthlyIncome = calculateEstimatedMonthlyIncome(
+      incomes,
+      monthStart.getTime(),
+      monthEnd.getTime(),
+    );
     const incomeReceivedThisMonth = calculateReceivedMonthlyIncome(
       incomes,
       monthStart.getTime(),

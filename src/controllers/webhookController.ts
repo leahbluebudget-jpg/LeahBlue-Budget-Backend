@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { NextFunction, Request, Response } from 'express';
 import { Resend } from 'resend';
-import { getEmailFrom, getPrimaryFrontendUrl } from '../config/env';
+import { getEmailFrom, getPrimaryFrontendUrl, getStanAllowedProducts } from '../config/env';
 import { AccessKey } from '../models/AccessKey';
 import { User } from '../models/User';
 
@@ -39,6 +39,24 @@ function extractCustomerEmail(body: Record<string, unknown>): string {
   return typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
 }
 
+function extractOptionalString(
+  body: Record<string, unknown>,
+  keys: readonly string[],
+): string | null {
+  for (const key of keys) {
+    const val = body[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return String(val);
+    }
+  }
+  return null;
+}
+
+const TEN_MINUTES_MS = 10 * 60 * 1000;
+
 /**
  * Handles incoming webhooks from Stan Store upon purchase.
  * - For existing / previously refunded users: ensures `hasPaidAccess = true` and emails a direct login/reset link.
@@ -61,10 +79,51 @@ export async function handleStanStoreWebhook(
     const body = (req.body || {}) as Record<string, unknown>;
     const email = extractCustomerEmail(body);
     const rawName = body.name || body.customer_name || body['Customer Name'] || body.first_name || '';
+    const orderId = extractOptionalString(body, ['order_id', 'Order_ID', 'orderId', 'id']);
+    const productName = extractOptionalString(body, [
+      'product_name',
+      'productName',
+      'Product Name',
+      'offer_name',
+      'product',
+    ]);
+    const productId = extractOptionalString(body, ['product_id', 'productId', 'Product_ID']);
+
+    // Optional product allowlist check (only filters when STAN_ALLOWED_PRODUCTS is non-empty AND payload supplies a product)
+    const allowedProducts = getStanAllowedProducts();
+    if (allowedProducts.length > 0 && (productName || productId)) {
+      const candidates = [productName, productId]
+        .filter((v): v is string => Boolean(v))
+        .map((v) => v.toLowerCase());
+      const isAllowed = candidates.some((candidate) => allowedProducts.includes(candidate));
+      if (!isAllowed) {
+        res.status(200).json({
+          ok: true,
+          ignored: true,
+          message: 'Webhook ignored: product is not in STAN_ALLOWED_PRODUCTS',
+          productName: productName || productId,
+        });
+        return;
+      }
+    }
 
     if (!email) {
       res.status(400).json({ message: 'Customer email is required in webhook payload' });
       return;
+    }
+
+    // Deduplicate repeated webhooks carrying the same orderId before sending any email
+    if (orderId) {
+      const existingOrderKey = await AccessKey.findOne({ orderId });
+      if (existingOrderKey) {
+        res.status(200).json({
+          ok: true,
+          duplicate: true,
+          message: 'Duplicate order webhook ignored',
+          orderId,
+        });
+        return;
+      }
     }
 
     const resendApiKey = process.env.RESEND_API_KEY;
@@ -145,17 +204,54 @@ export async function handleStanStoreWebhook(
       return;
     }
 
-    // New customer: generate secure 32-byte hex activation token (30-day expiration)
-    const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    // New customer: when orderId is absent, skip duplicate sends if an unused unexpired key was created in the last 10 minutes
+    const now = new Date();
+    if (!orderId) {
+      const tenMinutesAgo = new Date(now.getTime() - TEN_MINUTES_MS);
+      const recentUnusedKey = await AccessKey.findOne({
+        email,
+        isUsed: false,
+        createdAt: { $gte: tenMinutesAgo },
+        $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+      });
+      if (recentUnusedKey) {
+        res.status(200).json({
+          ok: true,
+          duplicate: true,
+          message: 'Recent unused activation key already sent for this email',
+        });
+        return;
+      }
+    }
 
-    const accessKey = await AccessKey.create({
-      token,
-      email,
-      customerName: customerName || undefined,
-      expiresAt,
-      source: 'stan-store',
-    });
+    // Generate secure 32-byte hex activation token (30-day expiration)
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+
+    let accessKey;
+    try {
+      accessKey = await AccessKey.create({
+        token,
+        email,
+        customerName: customerName || undefined,
+        orderId: orderId || null,
+        productName: productName || null,
+        expiresAt,
+        source: 'stan-store',
+      });
+    } catch (createErr) {
+      const mongoCode = (createErr as { code?: number })?.code;
+      if (mongoCode === 11000 && orderId) {
+        res.status(200).json({
+          ok: true,
+          duplicate: true,
+          message: 'Duplicate order webhook ignored',
+          orderId,
+        });
+        return;
+      }
+      throw createErr;
+    }
 
     const activationLink = `${frontendUrl}/register?token=${token}&email=${encodeURIComponent(email)}`;
 

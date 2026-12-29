@@ -28,6 +28,7 @@ export interface IBill extends Document {
   category: string;
   isPaid: boolean;
   lastPaidDate?: Date | null;
+  paymentLockAt?: Date | null;
   paymentHistory?: IBillPaymentHistory[];
   createdAt: Date;
   updatedAt: Date;
@@ -79,6 +80,10 @@ const billSchema = new Schema<IBill>(
       default: false,
     },
     lastPaidDate: {
+      type: Date,
+      default: null,
+    },
+    paymentLockAt: {
       type: Date,
       default: null,
     },

@@ -1,11 +1,12 @@
 import { NextFunction, Request, Response } from 'express';
 import mongoose from 'mongoose';
-import { Bill } from '../models/Bill';
+import { Bill, IBill } from '../models/Bill';
 import { CategoryBudget } from '../models/CategoryBudget';
 import { Goal } from '../models/Goal';
 import { IIncome, Income, PaySchedule } from '../models/Income';
 import {
   ICategoryAllocation,
+  IPaycheckPlan,
   IReservedBillSnapshot,
   PaycheckPlan,
 } from '../models/PaycheckPlan';
@@ -36,11 +37,55 @@ const CADENCE_DIVISORS: Record<PaySchedule, number> = {
 };
 
 const DEFAULT_CATEGORIES = [
-  { name: 'Groceries', amount: 200 },
-  { name: 'Gas / Transportation', amount: 60 },
-  { name: 'Kids & Family', amount: 75 },
-  { name: 'Household Essentials', amount: 50 },
+  { name: 'Groceries', amount: 0 },
+  { name: 'Gas / Transportation', amount: 0 },
+  { name: 'Kids & Family', amount: 0 },
+  { name: 'Household Essentials', amount: 0 },
 ];
+
+/**
+ * Reconciles live Bill `nextDueDate` and `dueDate` onto a saved PaycheckPlan's
+ * `reservedBills` snapshot when the plan's `payDate` is today or in the future.
+ * Strictly preserves the user's saved `selected`, `amount`, category/savings/personal
+ * allocations, and `notes`. Historical plans (`payDate < todayStartMs`) are left untouched.
+ */
+function reconcilePlanWithLiveBills(
+  plan: IPaycheckPlan,
+  liveBillsById: ReadonlyMap<string, IBill>,
+  todayStartMs: number,
+  now: Date,
+) {
+  const obj = plan.toObject();
+  const planPayDate = new Date(plan.payDate);
+  const planPayDayMs = Date.UTC(
+    planPayDate.getUTCFullYear(),
+    planPayDate.getUTCMonth(),
+    planPayDate.getUTCDate(),
+  );
+
+  if (
+    planPayDayMs < todayStartMs ||
+    !Array.isArray(obj.reservedBills) ||
+    obj.reservedBills.length === 0
+  ) {
+    return obj;
+  }
+
+  obj.reservedBills = obj.reservedBills.map((item: IReservedBillSnapshot) => {
+    const billIdStr = item.billId ? String(item.billId) : '';
+    const liveBill = billIdStr ? liveBillsById.get(billIdStr) : undefined;
+    if (!liveBill) return item;
+
+    const liveEffectiveDueDate = resolveEffectiveNextDueDate(liveBill, now);
+    return {
+      ...item,
+      dueDate: liveBill.dueDate,
+      nextDueDate: liveEffectiveDueDate,
+    };
+  });
+
+  return obj;
+}
 
 function getUtcDayBounds(date: Date): { startOfDay: Date; endOfDay: Date } {
   const y = date.getUTCFullYear();
@@ -243,10 +288,16 @@ export async function getPaycheckPlanSuggestion(
     const cadenceDivisor = CADENCE_DIVISORS[paySchedule] ?? 2;
 
     const { startOfDay, endOfDay } = getUtcDayBounds(payDate);
-    const existingPlan = await PaycheckPlan.findOne({
+    const existingPlanDoc = await PaycheckPlan.findOne({
       userId,
       payDate: { $gte: startOfDay, $lte: endOfDay },
-    });
+    }).sort({ createdAt: -1 });
+    const liveBillsById = new Map<string, IBill>(
+      allBills.map((b) => [b._id.toString(), b]),
+    );
+    const existingPlan = existingPlanDoc
+      ? reconcilePlanWithLiveBills(existingPlanDoc, liveBillsById, todayStartMs, now)
+      : null;
 
     // 1. Reserved unpaid bills due within this paycheck's coverage window (through day before following payday)
     //    Also captures any still-unpaid overdue/pre-payday bills (dueMs <= coverageEndMs), while excluding
@@ -454,11 +505,11 @@ export async function createPaycheckPlan(
 
     const { startOfDay, endOfDay } = getUtcDayBounds(targetPayDate);
 
-    // If a plan already exists for this user and this calendar day, update it to prevent duplicates
+    // If a plan already exists for this user and this calendar day, update the latest one to prevent duplicates
     const existingPlan = await PaycheckPlan.findOne({
       userId,
       payDate: { $gte: startOfDay, $lte: endOfDay },
-    });
+    }).sort({ createdAt: -1 });
 
     if (existingPlan) {
       if (validatedIncomeId) {
@@ -522,6 +573,27 @@ export async function getPaycheckPlanById(
     const plan = await PaycheckPlan.findOne({ _id: id, userId });
     if (!plan) {
       res.status(404).json({ message: 'Paycheck plan not found' });
+      return;
+    }
+
+    const now = new Date();
+    const todayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const planPayDayMs = Date.UTC(
+      plan.payDate.getUTCFullYear(),
+      plan.payDate.getUTCMonth(),
+      plan.payDate.getUTCDate(),
+    );
+
+    if (
+      planPayDayMs >= todayStartMs &&
+      Array.isArray(plan.reservedBills) &&
+      plan.reservedBills.length > 0
+    ) {
+      const liveBills = await Bill.find({ userId });
+      const liveBillsById = new Map<string, IBill>(
+        liveBills.map((b) => [b._id.toString(), b]),
+      );
+      res.status(200).json(reconcilePlanWithLiveBills(plan, liveBillsById, todayStartMs, now));
       return;
     }
 
@@ -590,6 +662,22 @@ export async function updatePaycheckPlan(
         res.status(400).json({ message: 'Invalid payDate value' });
         return;
       }
+
+      const { startOfDay, endOfDay } = getUtcDayBounds(parsedDate);
+      const conflictingPlan = await PaycheckPlan.findOne({
+        userId,
+        _id: { $ne: id },
+        payDate: { $gte: startOfDay, $lte: endOfDay },
+      });
+      if (conflictingPlan) {
+        res.status(409).json({
+          message: 'Another paycheck plan already exists for this pay date.',
+          code: 'DUPLICATE_PAY_DATE',
+          existingPlanId: conflictingPlan._id,
+        });
+        return;
+      }
+
       plan.payDate = parsedDate;
     }
 
@@ -708,6 +796,29 @@ export async function getPaycheckPlans(
     if (!userId) return;
 
     const plans = await PaycheckPlan.find({ userId }).sort({ createdAt: -1 }).limit(20);
+    const now = new Date();
+    const todayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+
+    const hasFutureWithBills = plans.some((p) => {
+      const pDayMs = Date.UTC(
+        p.payDate.getUTCFullYear(),
+        p.payDate.getUTCMonth(),
+        p.payDate.getUTCDate(),
+      );
+      return pDayMs >= todayStartMs && Array.isArray(p.reservedBills) && p.reservedBills.length > 0;
+    });
+
+    if (hasFutureWithBills) {
+      const liveBills = await Bill.find({ userId });
+      const liveBillsById = new Map<string, IBill>(
+        liveBills.map((b) => [b._id.toString(), b]),
+      );
+      res
+        .status(200)
+        .json(plans.map((p) => reconcilePlanWithLiveBills(p, liveBillsById, todayStartMs, now)));
+      return;
+    }
+
     res.status(200).json(plans);
   } catch (error) {
     next(error);

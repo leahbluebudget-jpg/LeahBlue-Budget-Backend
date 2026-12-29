@@ -86,6 +86,9 @@ export async function getBills(
 
 /**
  * Creates a new bill for the authenticated user and initializes `nextDueDate` at UTC midnight.
+ * Accepts optional `nextDueDate` / `firstDueDate` (`YYYY-MM-DD`) and derives `dueDate` (1-31).
+ * When only day `1-31` is supplied and that day has already passed in the current UTC month,
+ * advances `initialNextDueDate` to the following month so new bills do not appear immediately overdue.
  */
 export async function createBill(
   req: Request,
@@ -98,11 +101,31 @@ export async function createBill(
 
     const payload = normalizeBillPayload(pickDefinedFields(req.body, BILL_FIELDS));
     const now = new Date();
-    const dueDayNum = Number(payload.dueDate);
-    const initialNextDueDate =
-      Number.isInteger(dueDayNum) && dueDayNum >= 1 && dueDayNum <= 31
-        ? resolveEffectiveDateForMonth(dueDayNum, now.getUTCFullYear(), now.getUTCMonth())
-        : undefined;
+    const year = now.getUTCFullYear();
+    const month = now.getUTCMonth();
+    const todayStartMs = Date.UTC(year, month, now.getUTCDate());
+
+    const rawExplicitDate = req.body?.nextDueDate ?? req.body?.firstDueDate;
+    let initialNextDueDate: Date | undefined;
+
+    if (rawExplicitDate !== undefined && rawExplicitDate !== null && rawExplicitDate !== '') {
+      const parsedExplicit = parseAndClampUtcDate(rawExplicitDate);
+      if (!parsedExplicit) {
+        res.status(400).json({ message: 'Invalid nextDueDate value' });
+        return;
+      }
+      initialNextDueDate = parsedExplicit;
+      payload.dueDate = parsedExplicit.getUTCDate();
+    } else {
+      const dueDayNum = Number(payload.dueDate);
+      if (Number.isInteger(dueDayNum) && dueDayNum >= 1 && dueDayNum <= 31) {
+        const currentMonthCandidate = resolveEffectiveDateForMonth(dueDayNum, year, month);
+        initialNextDueDate =
+          currentMonthCandidate.getTime() < todayStartMs
+            ? resolveEffectiveDateForMonth(dueDayNum, year, month + 1)
+            : currentMonthCandidate;
+      }
+    }
 
     const bill = await Bill.create({
       ...payload,
@@ -126,7 +149,7 @@ export async function createBill(
 
 /**
  * Updates a bill owned by the authenticated user and keeps `nextDueDate` in sync
- * when `dueDate` or `frequency` changes.
+ * when `nextDueDate`/`firstDueDate`, `dueDate`, or `frequency` changes.
  */
 export async function updateBill(
   req: Request,
@@ -141,9 +164,22 @@ export async function updateBill(
     if (!id) return;
 
     const rawUpdates = pickDefinedFields(req.body, BILL_FIELDS);
-    if (Object.keys(rawUpdates).length === 0) {
+    const rawExplicitDate = req.body?.nextDueDate ?? req.body?.firstDueDate;
+    const hasExplicitDate =
+      rawExplicitDate !== undefined && rawExplicitDate !== null && rawExplicitDate !== '';
+
+    if (Object.keys(rawUpdates).length === 0 && !hasExplicitDate) {
       res.status(400).json({ message: 'No valid fields provided for update' });
       return;
+    }
+
+    let parsedExplicitDate: Date | null = null;
+    if (hasExplicitDate) {
+      parsedExplicitDate = parseAndClampUtcDate(rawExplicitDate);
+      if (!parsedExplicitDate) {
+        res.status(400).json({ message: 'Invalid nextDueDate value' });
+        return;
+      }
     }
 
     const updates = normalizeBillPayload(rawUpdates);
@@ -162,7 +198,10 @@ export async function updateBill(
     Object.assign(bill, updates);
 
     const now = new Date();
-    if (dueDateChanged || frequencyChanged || !bill.nextDueDate) {
+    if (parsedExplicitDate) {
+      bill.nextDueDate = parsedExplicitDate;
+      bill.dueDate = parsedExplicitDate.getUTCDate();
+    } else if (dueDateChanged || frequencyChanged || !bill.nextDueDate) {
       const targetYear = bill.nextDueDate
         ? bill.nextDueDate.getUTCFullYear()
         : now.getUTCFullYear();
@@ -240,12 +279,6 @@ export async function markBillAsPaid(
     const id = requireValidId(req.params.id, res);
     if (!id) return;
 
-    const bill = await Bill.findOne({ _id: id, userId });
-    if (!bill) {
-      res.status(404).json({ message: 'Bill not found' });
-      return;
-    }
-
     const isMarkingPaid = typeof req.body?.isPaid === 'boolean' ? req.body.isPaid : true;
     const now = new Date();
     const year = now.getUTCFullYear();
@@ -253,111 +286,163 @@ export async function markBillAsPaid(
     const todayStartMs = Date.UTC(year, month, now.getUTCDate());
 
     if (isMarkingPaid) {
-      if (bill.frequency === 'one-time' && bill.isPaid) {
-        res.status(409).json({
-          message: 'This one-time bill has already been marked as paid.',
-          code: 'ALREADY_PAID',
-        });
-        return;
-      }
+      // Atomically acquire a short-lived payment lock BEFORE creating any Expense so
+      // concurrent double-click requests cannot create duplicate expenses.
+      const lockWindowCutoff = new Date(now.getTime() - 30_000);
+      const bill = await Bill.findOneAndUpdate(
+        {
+          _id: id,
+          userId,
+          $or: [
+            { paymentLockAt: null },
+            { paymentLockAt: { $exists: false } },
+            { paymentLockAt: { $lt: lockWindowCutoff } },
+          ],
+        },
+        { $set: { paymentLockAt: now } },
+        { new: true },
+      );
 
-      const previousDueDate = resolveEffectiveNextDueDate(bill, now);
-      const previousDueDay = bill.dueDate;
-      const alreadyPaidForCycle = isBillPaidForCurrentCycle(bill, previousDueDate, now);
-
-      if (
-        bill.frequency !== 'one-time' &&
-        alreadyPaidForCycle &&
-        req.body?.confirmEarlyPayment !== true
-      ) {
-        res.status(409).json({
-          message: 'This bill has already been paid for the current billing cycle.',
-          code: 'ALREADY_PAID_FOR_CYCLE',
-          nextDueDate: previousDueDate.toISOString(),
-        });
-        return;
-      }
-
-      const rawPaidDate = req.body?.paidDate;
-      let paymentDate: Date;
-      if (rawPaidDate !== undefined && rawPaidDate !== null && rawPaidDate !== '') {
-        const parsedPaidDate = parseAndClampUtcDate(rawPaidDate);
-        if (!parsedPaidDate) {
-          res.status(400).json({ message: 'Invalid paidDate value' });
+      if (!bill) {
+        const exists = await Bill.findOne({ _id: id, userId });
+        if (!exists) {
+          res.status(404).json({ message: 'Bill not found' });
           return;
         }
-        paymentDate = parsedPaidDate;
-      } else {
-        paymentDate = new Date(todayStartMs);
+        res.status(409).json({
+          message: 'A payment for this bill is already being processed.',
+          code: 'PAYMENT_IN_PROGRESS',
+        });
+        return;
       }
 
-      // 1. Create linked Expense using canonical UTC-midnight paymentDate
-      const expense = await Expense.create({
-        userId,
-        billId: bill._id,
-        amount: bill.amount,
-        category: bill.category || 'Bills',
-        description: bill.name,
-        date: paymentDate,
-      });
+      let lockReleased = false;
+      try {
+        if (bill.frequency === 'one-time' && bill.isPaid) {
+          res.status(409).json({
+            message: 'This one-time bill has already been marked as paid.',
+            code: 'ALREADY_PAID',
+          });
+          return;
+        }
 
-      // 2. Record payment history (with Undo snapshot) and lastPaidDate using the same paymentDate
-      bill.lastPaidDate = paymentDate;
-      if (!bill.paymentHistory) {
-        bill.paymentHistory = [];
+        const previousDueDate = resolveEffectiveNextDueDate(bill, now);
+        const previousDueDay = bill.dueDate;
+        const alreadyPaidForCycle = isBillPaidForCurrentCycle(bill, previousDueDate, now);
+
+        if (
+          bill.frequency !== 'one-time' &&
+          alreadyPaidForCycle &&
+          req.body?.confirmEarlyPayment !== true
+        ) {
+          res.status(409).json({
+            message: 'This bill has already been paid for the current billing cycle.',
+            code: 'ALREADY_PAID_FOR_CYCLE',
+            nextDueDate: previousDueDate.toISOString(),
+          });
+          return;
+        }
+
+        const rawPaidDate = req.body?.paidDate;
+        let paymentDate: Date;
+        if (rawPaidDate !== undefined && rawPaidDate !== null && rawPaidDate !== '') {
+          const parsedPaidDate = parseAndClampUtcDate(rawPaidDate);
+          if (!parsedPaidDate) {
+            res.status(400).json({ message: 'Invalid paidDate value' });
+            return;
+          }
+          paymentDate = parsedPaidDate;
+        } else {
+          paymentDate = new Date(todayStartMs);
+        }
+
+        // 1. Create linked Expense using canonical UTC-midnight paymentDate
+        const expense = await Expense.create({
+          userId,
+          billId: bill._id,
+          amount: bill.amount,
+          category: bill.category || 'Bills',
+          description: bill.name,
+          date: paymentDate,
+        });
+
+        try {
+          // 2. Record payment history (with Undo snapshot) and lastPaidDate using the same paymentDate
+          bill.lastPaidDate = paymentDate;
+          if (!bill.paymentHistory) {
+            bill.paymentHistory = [];
+          }
+          bill.paymentHistory.push({
+            paidAt: paymentDate,
+            amount: bill.amount,
+            expenseId: expense._id,
+            previousDueDate,
+            previousDueDay,
+          });
+
+          let rolledForward = false;
+          let nextDueDate: Date = previousDueDate;
+
+          // 3. Recurring roll-forward vs one-time
+          if (bill.frequency !== 'one-time') {
+            const { nextDueDay, nextDueDate: computedNextDate } = computeNextBillingCycle(
+              bill.dueDate,
+              bill.frequency,
+              now,
+              previousDueDate,
+            );
+            // Preserve original anchor day for monthly/yearly (e.g. 31st stays 31st across Feb);
+            // update dueDate only for weekly/biweekly cycles.
+            bill.dueDate = nextDueDay;
+            bill.nextDueDate = computedNextDate;
+            bill.isPaid = false; // Reset for next cycle
+            nextDueDate = computedNextDate;
+            rolledForward = true;
+          } else {
+            bill.nextDueDate = previousDueDate;
+            bill.isPaid = true;
+          }
+
+          bill.paymentLockAt = null;
+          await bill.save();
+          lockReleased = true;
+
+          const effectiveDueDate = resolveEffectiveNextDueDate(bill, now);
+          const effectiveDueDay = effectiveDueDate.getUTCDate();
+          const isOverdue = !bill.isPaid && effectiveDueDate.getTime() < todayStartMs;
+          const isPaidForCurrentCycle = isBillPaidForCurrentCycle(bill, effectiveDueDate, now);
+
+          res.status(200).json({
+            ...bill.toObject(),
+            effectiveDueDay,
+            effectiveDueDate: effectiveDueDate.toISOString(),
+            isOverdue,
+            isPaidForCurrentCycle,
+            rolledForward,
+            nextDueDate: nextDueDate.toISOString(),
+            message: rolledForward
+              ? `Bill paid, recorded in Expenses, and rolled forward to next due date.`
+              : 'Bill marked as paid and recorded in Expenses.',
+          });
+          return;
+        } catch (saveError) {
+          // Clean up orphaned linked expense if bill persistence fails
+          await Expense.deleteOne({ _id: expense._id, userId }).catch(() => {});
+          throw saveError;
+        }
+      } finally {
+        if (!lockReleased) {
+          await Bill.updateOne({ _id: id, userId }, { $set: { paymentLockAt: null } }).catch(
+            () => {},
+          );
+        }
       }
-      bill.paymentHistory.push({
-        paidAt: paymentDate,
-        amount: bill.amount,
-        expenseId: expense._id,
-        previousDueDate,
-        previousDueDay,
-      });
-
-      let rolledForward = false;
-      let nextDueDate: Date = previousDueDate;
-
-      // 3. Recurring roll-forward vs one-time
-      if (bill.frequency !== 'one-time') {
-        const { nextDueDay, nextDueDate: computedNextDate } = computeNextBillingCycle(
-          bill.dueDate,
-          bill.frequency,
-          now,
-          previousDueDate,
-        );
-        // Preserve original anchor day for monthly/yearly (e.g. 31st stays 31st across Feb);
-        // update dueDate only for weekly/biweekly cycles.
-        bill.dueDate = nextDueDay;
-        bill.nextDueDate = computedNextDate;
-        bill.isPaid = false; // Reset for next cycle
-        nextDueDate = computedNextDate;
-        rolledForward = true;
-      } else {
-        bill.nextDueDate = previousDueDate;
-        bill.isPaid = true;
-      }
-
-      await bill.save();
-
-      const effectiveDueDate = resolveEffectiveNextDueDate(bill, now);
-      const effectiveDueDay = effectiveDueDate.getUTCDate();
-      const isOverdue = !bill.isPaid && effectiveDueDate.getTime() < todayStartMs;
-      const isPaidForCurrentCycle = isBillPaidForCurrentCycle(bill, effectiveDueDate, now);
-
-      res.status(200).json({
-        ...bill.toObject(),
-        effectiveDueDay,
-        effectiveDueDate: effectiveDueDate.toISOString(),
-        isOverdue,
-        isPaidForCurrentCycle,
-        rolledForward,
-        nextDueDate: nextDueDate.toISOString(),
-        message: rolledForward
-          ? `Bill paid, recorded in Expenses, and rolled forward to next due date.`
-          : 'Bill marked as paid and recorded in Expenses.',
-      });
-      return;
     } else {
+      const bill = await Bill.findOne({ _id: id, userId });
+      if (!bill) {
+        res.status(404).json({ message: 'Bill not found' });
+        return;
+      }
       // Unmarking as paid / undoing payment
       const hasHistory = Array.isArray(bill.paymentHistory) && bill.paymentHistory.length > 0;
       if (!bill.isPaid && !bill.lastPaidDate && !hasHistory) {
