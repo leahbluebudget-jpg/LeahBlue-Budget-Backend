@@ -195,6 +195,25 @@ export async function handleStanStoreWebhook(
         return;
       }
 
+      if (orderId) {
+        const now = new Date();
+        await AccessKey.create({
+          token: crypto.randomBytes(32).toString('hex'),
+          email,
+          customerName: customerName || undefined,
+          orderId,
+          productName: productName || null,
+          isUsed: true,
+          usedAt: now,
+          source: 'stan-store-reactivation',
+        }).catch((auditErr) => {
+          const mongoCode = (auditErr as { code?: number })?.code;
+          if (mongoCode !== 11000) {
+            console.error('Failed to record reactivation orderId audit key:', auditErr);
+          }
+        });
+      }
+
       res.status(200).json({
         success: true,
         message: 'Existing user access confirmed and email sent',
